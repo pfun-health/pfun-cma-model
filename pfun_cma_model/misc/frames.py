@@ -69,6 +69,33 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # -- building tables --------------------------------------------------------
 
 
+def _text_if_mixed(values: Any) -> Any:
+    """A list that mixes text with other values is kept as text.
+
+    polars would otherwise turn the cells that do not fit the first type into
+    missing values without a word (``[100.0, "oops"]`` -> ``[100.0, null]``).
+    """
+    if not isinstance(values, (list, tuple)):
+        return values
+    has_text = any(isinstance(v, str) for v in values)
+    if has_text and any(v is not None and not isinstance(v, str) for v in values):
+        return pl.Series(
+            [None if v is None else str(v) for v in values], dtype=pl.String
+        )
+    return values
+
+
+def _frame_from_columns(columns: Mapping) -> pl.DataFrame:
+    try:
+        return pl.DataFrame(
+            {name: _text_if_mixed(values) for name, values in columns.items()},
+            strict=False,
+        )
+    except pl.exceptions.ShapeError as exc:
+        # the error (and so the HTTP 400) that pandas gave for ragged columns
+        raise ValueError("All arrays must be of the same length") from exc
+
+
 def as_frame(data: Any) -> pl.DataFrame:
     """Return ``data`` as a polars DataFrame.
 
@@ -76,6 +103,9 @@ def as_frame(data: Any) -> pl.DataFrame:
     values, a mapping of column name to ``{row label: value}`` (the shape of
     ``DataFrame.to_json()``), a list of records, or any table object with a
     ``to_dict(orient="list")`` method.
+
+    Columns of different lengths raise ``ValueError``. A column that mixes
+    text with numbers is kept as text.
     """
     if isinstance(data, pl.DataFrame):
         return data
@@ -91,9 +121,9 @@ def as_frame(data: Any) -> pl.DataFrame:
                 name: [column.get(label) for label in labels]
                 for name, column in data.items()
             }
-        return pl.DataFrame(dict(data), strict=False)
+        return _frame_from_columns(data)
     if hasattr(data, "to_dict") and not isinstance(data, (list, tuple)):
-        return pl.DataFrame(data.to_dict(orient="list"), strict=False)
+        return _frame_from_columns(data.to_dict(orient="list"))
     return pl.DataFrame(data, strict=False)
 
 
@@ -148,7 +178,8 @@ def read_csv(path: str | PathLike) -> pl.DataFrame:
 
     The whole file is used to work out column types, the markers pandas
     treats as missing become nulls, blank lines are skipped, and blank or
-    repeated column names are renamed the way pandas renames them.
+    repeated column names are renamed the way pandas renames them. A column of
+    whole numbers with missing cells is read as floats, as in pandas.
     """
     kept = io.BytesIO()
     text = io.TextIOWrapper(kept, encoding="utf-8", newline="")
@@ -157,7 +188,8 @@ def read_csv(path: str | PathLike) -> pl.DataFrame:
         lines = _RecordLines(f)
         first = True
         for record in csv.reader(lines):
-            is_blank = not "".join(lines.current).strip()
+            # pandas skips a line of spaces and tabs only; other whitespace is a value
+            is_blank = not "".join(lines.current).strip(" \t\r\n")
             lines.current.clear()
             if is_blank:
                 continue
@@ -168,7 +200,14 @@ def read_csv(path: str | PathLike) -> pl.DataFrame:
     text.flush()
     text.detach()
     kept.seek(0)
-    return pl.read_csv(kept, null_values=CSV_NULL_VALUES, infer_schema_length=None)
+    df = pl.read_csv(kept, null_values=CSV_NULL_VALUES, infer_schema_length=None)
+    #: whole numbers with gaps are floats in pandas, and are written as 1.0, not 1
+    gaps = [
+        name
+        for name, dtype in df.schema.items()
+        if dtype.is_integer() and df[name].null_count() > 0
+    ]
+    return df.with_columns(pl.col(gaps).cast(pl.Float64)) if gaps else df
 
 
 # -- time helpers -----------------------------------------------------------
@@ -445,7 +484,7 @@ def _display_floats(values: list[float | None], digits: int = 6) -> list[str]:
     return [x.strip() for x in texts]
 
 
-def _display_cells(series: pl.Series, max_width: int = 50) -> list[str]:
+def _display_cells(series: pl.Series) -> list[str]:
     dtype = series.dtype
     if dtype.is_float():
         return _display_floats(series.to_list())
@@ -456,8 +495,8 @@ def _display_cells(series: pl.Series, max_width: int = 50) -> list[str]:
         if v is None:
             if isinstance(dtype, pl.Datetime):
                 text = "NaT"
-            elif dtype == pl.String:
-                text = "NaN"
+            elif dtype in (pl.String, pl.Boolean):
+                text = "NaN"  # how pandas shows a missing cell read from a CSV
             else:
                 text = "None"
         elif isinstance(v, bool):
@@ -466,8 +505,6 @@ def _display_cells(series: pl.Series, max_width: int = 50) -> list[str]:
             text = v.isoformat(sep=" ")
         else:
             text = str(v).replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
-            if len(text) > max_width:
-                text = text[: max_width - 3] + "..."
         out.append(text)
     return out
 

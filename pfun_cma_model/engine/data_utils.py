@@ -1,3 +1,4 @@
+import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -35,8 +36,26 @@ _NS_PER_DAY = 86_400_000_000_000
 # -- reading times ----------------------------------------------------------
 
 
+#: digits of a second's fraction beyond the microsecond ("…:00.123456789Z" -> "789")
+_BEYOND_MICROS = re.compile(r"(?<=[.,]\d{6})\d+")
+
+
+def _parse_iso(text: str) -> tuple[datetime, int]:
+    """Read ISO 8601 text as a datetime plus the nanoseconds it cannot hold."""
+    text = text.strip()
+    extra = _BEYOND_MICROS.search(text)
+    if extra is None:
+        return datetime.fromisoformat(text), 0
+    nanos = int(extra.group()[:3].ljust(3, "0"))
+    return datetime.fromisoformat(text[: extra.start()] + text[extra.end() :]), nanos
+
+
 def _to_datetimes(values: Any) -> List[Optional[datetime]]:
-    """Return the values as Python datetimes (ISO 8601 text is parsed)."""
+    """Return the values as Python datetimes (ISO 8601 text is parsed).
+
+    Accepts a polars column, a NumPy ``datetime64`` array, or any sequence of
+    datetimes, dates, ``datetime64`` values and ISO 8601 text.
+    """
     if isinstance(values, pl.Series):
         if values.dtype == pl.String:
             values = values.to_list()
@@ -46,8 +65,12 @@ def _to_datetimes(values: Any) -> List[Optional[datetime]]:
             raise TypeError(
                 f"expected a column of datetimes or ISO 8601 text, got {values.dtype}"
             )
+    elif isinstance(values, ndarray) and values.dtype.kind == "M":
+        values = values.astype("datetime64[us]").tolist()
     out: List[Optional[datetime]] = []
     for v in values:
+        if isinstance(v, np.datetime64):
+            v = v.astype("datetime64[us]").item()
         if v is None:
             out.append(None)
         elif isinstance(v, datetime):
@@ -55,7 +78,7 @@ def _to_datetimes(values: Any) -> List[Optional[datetime]]:
         elif isinstance(v, date):
             out.append(datetime(v.year, v.month, v.day))
         elif isinstance(v, str):
-            out.append(datetime.fromisoformat(v.strip()))
+            out.append(_parse_iso(v)[0])
         else:
             raise TypeError(f"cannot read {v!r} as a datetime")
     return out
@@ -67,17 +90,36 @@ def _utc_micros(stamp: datetime) -> int:
     return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
+def _epoch_ns(values: Any) -> ndarray:
+    """Nanoseconds since the Unix epoch (UTC) for any input `_to_datetimes` reads.
+
+    Nanosecond precision is kept for polars and NumPy datetimes and for ISO
+    text with more than six fractional digits. Naive times are taken as UTC.
+    """
+    if isinstance(values, pl.Series) and isinstance(values.dtype, pl.Datetime):
+        stamps = values
+        if values.dtype.time_zone is None:  # type: ignore[union-attr]
+            stamps = values.dt.replace_time_zone("UTC")
+        return stamps.cast(pl.Datetime("ns", "UTC")).cast(pl.Int64).to_numpy()
+    if isinstance(values, ndarray) and values.dtype.kind == "M":
+        return values.astype("datetime64[ns]").astype(np.int64)
+    if isinstance(values, pl.Series):
+        values = values.to_list()
+    out = []
+    for v in values:
+        if isinstance(v, np.datetime64):
+            out.append(int(v.astype("datetime64[ns]").astype(np.int64)))
+        elif isinstance(v, str):
+            stamp, nanos = _parse_iso(v)
+            out.append(_utc_micros(stamp) * 1000 + nanos)
+        else:
+            out.append(_utc_micros(_to_datetimes([v])[0]) * 1000)  # type: ignore[arg-type]
+    return array(out, dtype=np.int64)
+
+
 def _time_ns(series: pl.Series) -> ndarray:
     """Nanoseconds since the Unix epoch for a datetime (or ISO text) column."""
-    if isinstance(series.dtype, pl.Datetime):
-        stamps = series
-        if series.dtype.time_zone is None:  # type: ignore[union-attr]
-            stamps = series.dt.replace_time_zone("UTC")
-        return stamps.cast(pl.Datetime("ns", "UTC")).cast(pl.Int64).to_numpy()
-    return array(
-        [_utc_micros(d) * 1000 for d in _to_datetimes(series)],  # type: ignore[arg-type]
-        dtype=np.int64,
-    )
+    return _epoch_ns(series)
 
 
 def _time_column(name: str, time_ns: ndarray) -> pl.Series:
@@ -88,8 +130,28 @@ def _time_column(name: str, time_ns: ndarray) -> pl.Series:
 
 
 def _float_column(series: pl.Series) -> ndarray:
-    """A column as a float array, with missing values as NaN."""
-    return series.cast(pl.Float64, strict=False).to_numpy().astype(float)
+    """A column as a float array, with missing values as NaN.
+
+    Text is read with ``float()``, so a cell that is not a number raises
+    ``ValueError`` instead of being taken as missing.
+    """
+    if series.dtype == pl.String:
+        return array(
+            [nan if v is None else float(v) for v in series.to_list()], dtype=float
+        )
+    try:
+        return series.cast(pl.Float64).to_numpy().astype(float)
+    except pl.exceptions.PolarsError as exc:
+        raise ValueError(
+            f"could not convert the '{series.name}' column ({series.dtype}) to float"
+        ) from exc
+
+
+def _reject_text(series: pl.Series, operation: str) -> None:
+    """Raise TypeError for a text column, which cannot be averaged."""
+    if series.dtype == pl.String:
+        #: the wording pandas used, which the API passes on in its error body
+        raise TypeError(f"dtype 'str' does not support operation '{operation}'")
 
 
 def _nargsort(values: ndarray) -> ndarray:
@@ -157,12 +219,11 @@ def to_decimal_hours(ixs: Any) -> ndarray:
 
 def to_decimal_secs(ixs: Any) -> ndarray:
     stamps = _to_datetimes(ixs)
-    secs = [0.0]
-    total = 0.0
-    for prev, cur in zip(stamps, stamps[1:]):
-        total += (cur - prev).total_seconds()  # type: ignore[operator]
-        secs.append(total)
-    return 3600.0 * to_decimal_hours(stamps)[0] + array(secs, dtype=float)
+    #: elapsed time between samples, from UTC instants (so a DST change in a
+    #: local time zone does not add or drop an hour)
+    steps = np.diff(_epoch_ns(ixs)) / 1_000_000_000
+    secs = np.concatenate([[0.0], np.cumsum(steps)])
+    return 3600.0 * to_decimal_hours(stamps)[0] + secs
 
 
 def _ns_to_decimal_hours(ns: ndarray) -> ndarray:
@@ -302,10 +363,17 @@ def interp_missing_data(
         cols = [c for c in df.columns if c != index]
     filled = []
     for col in cols:
-        y = _float_column(df[col])
-        missing = y != y
+        series = df[col]
+        missing = series.is_null().to_numpy()
+        if series.dtype.is_float():
+            missing = missing | series.is_nan().fill_null(False).to_numpy()
         if not missing.any():
-            continue
+            continue  # nothing to fill: the column is left as it is, whatever it holds
+        if not series.dtype.is_numeric():
+            raise TypeError(
+                f"cannot interpolate the '{col}' column: it holds {series.dtype}, not numbers"
+            )
+        y = _float_column(series)
         y[missing] = interp(xall[missing], xall[~missing], y[~missing])
         filled.append(pl.Series(col, y))
     return df.with_columns(filled) if filled else df
@@ -347,12 +415,33 @@ def _downsample_freq_ns(tmin_ns: int, tmax_ns: int, N: int) -> int:
     it comes out as one (otherwise a whole nanosecond), then divided by
     N - 1 and cut off again, as the pandas version did.
     """
-    span_seconds = (tmax_ns - tmin_ns) / 1_000_000_000
+    #: the span as pandas' Timedelta.total_seconds() gave it: whole seconds
+    #: plus the microseconds as a fraction (nanoseconds are left out)
+    whole_seconds, micros = divmod((tmax_ns - tmin_ns) // 1000, 1_000_000)
+    span_seconds = whole_seconds + micros / 1_000_000
     span_hours = span_seconds / 3600
     span_ns = int((span_hours * 3600) * 1_000_000_000)
     if span_ns % 1000 == 0:
         return int((span_ns // 1000) / (N - 1)) * 1000
     return int(span_ns / (N - 1))
+
+
+def _local_midnight_ns(instant_ns: int, zone: Optional[str]) -> int:
+    """The UTC instant (ns) of midnight on the local day that holds ``instant_ns``."""
+    if zone is None or zone == "UTC":
+        return instant_ns - (instant_ns % _NS_PER_DAY)
+    wall = (
+        pl.Series([instant_ns], dtype=pl.Datetime("ns", "UTC"))
+        .dt.convert_time_zone(zone)
+        .dt.replace_time_zone(None)
+    )
+    wall_ns = int(wall.cast(pl.Int64)[0])
+    midnight = pl.Series([wall_ns - (wall_ns % _NS_PER_DAY)], dtype=pl.Datetime("ns"))
+    return int(
+        midnight.dt.replace_time_zone(zone)
+        .dt.convert_time_zone("UTC")
+        .cast(pl.Int64)[0]
+    )
 
 
 def downsample_data(
@@ -368,22 +457,31 @@ def downsample_data(
 
     Returns:
     - df (DataFrame): The downsampled DataFrame with 'N' timesteps: the start of each time bin in the ``index`` column, and the mean of every other column over that bin (null where a bin is empty).
+      Bins are counted from midnight of the first day in the time zone of the ``index`` column, and the returned times keep that time zone (naive times stay naive).
     """
-    time_ns = _time_ns(df[index])
+    times = df[index]
+    time_ns = _time_ns(times)
     tmin, tmax = int(time_ns.min()), int(time_ns.max())
     #: end up with N samples
     freq = _downsample_freq_ns(tmin, tmax, N)
-    #: bins are counted from midnight (UTC) of the first day
-    origin = tmin - (tmin % _NS_PER_DAY)
+    #: bins are counted from midnight of the first day, in the input's time zone
+    zone = times.dtype.time_zone if isinstance(times.dtype, pl.Datetime) else "UTC"  # type: ignore[union-attr]
+    origin = _local_midnight_ns(tmin, zone)
     first = tmin - ((tmin - origin) % freq)
     last_offset = (tmax - origin) % freq
     last = tmax + (freq - last_offset) if last_offset > 0 else tmax + freq
     nbins = (last - first) // freq
     labels = (time_ns - first) // freq
-    columns = [_time_column(index, first + freq * np.arange(nbins, dtype=np.int64))]
+    labelled = _time_column(index, first + freq * np.arange(nbins, dtype=np.int64))
+    if zone is None:
+        labelled = labelled.dt.replace_time_zone(None)
+    elif zone != "UTC":
+        labelled = labelled.dt.convert_time_zone(zone)
+    columns = [labelled]
     for col in df.columns:
         if col == index:
             continue
+        _reject_text(df[col], "mean")
         means = _binned_mean(_float_column(df[col]), labels, nbins)
         columns.append(pl.Series(col, means).fill_nan(None))
     return pl.DataFrame(columns)
@@ -460,7 +558,11 @@ def format_data(
     t = _ns_to_decimal_hours(hours_to_duration_ns(tod))
     if "value" not in columns:
         columns["value"] = columns["sg"]  # for practice data
-    gvalues = _float_column(columns["value"])
+    gvalues = _float_column(
+        columns["value"]
+    )  # raises ValueError for text that is no number
+    #: the readings are averaged below, which text (even numeric text) does not support
+    _reject_text(columns["value"], "mean")
     g_units = guess_glucose_units(gvalues)
     gvalues_normed = normalize_glucose(gvalues, g_units)
     #: sort by time

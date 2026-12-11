@@ -204,16 +204,32 @@ _FREQ_UNITS_NS = {
 }
 
 
+_FREQ_PART = re.compile(r"\s*(\d+(?:\.\d*)?|\.\d+)?\s*([A-Za-z]+)")
+
+
 def _freq_to_ns(freq: str) -> int:
-    """Read a fixed frequency such as '2h', '30min' or '1.5h' as nanoseconds."""
-    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)?\s*([A-Za-z]+)\s*", str(freq))
-    unit = match.group(2) if match else ""
-    unit_ns = _FREQ_UNITS_NS.get(unit) or _FREQ_UNITS_NS.get(unit.lower())
-    if match is None or unit_ns is None:
-        raise ValueError(
-            f"Invalid frequency: {freq!r}. Use a fixed duration such as '2h' or '30min'."
-        )
-    ns = int(round(float(match.group(1) or 1) * unit_ns))
+    """Read a fixed frequency as nanoseconds.
+
+    One part ('2h', '30min', '1.5h') or several added together ('1h30min',
+    '1h 30min 15s').
+    """
+    text = str(freq).strip()
+    invalid = (
+        f"Invalid frequency: {freq!r}. "
+        "Use a fixed duration such as '2h', '30min' or '1h30min'."
+    )
+    if not text:
+        raise ValueError(invalid)
+    total, pos = 0.0, 0
+    while pos < len(text):
+        part = _FREQ_PART.match(text, pos)
+        unit = part.group(2) if part else ""
+        unit_ns = _FREQ_UNITS_NS.get(unit) or _FREQ_UNITS_NS.get(unit.lower())
+        if part is None or unit_ns is None:
+            raise ValueError(invalid)
+        total += float(part.group(1) or 1) * unit_ns
+        pos = part.end()
+    ns = int(round(total))
     if ns <= 0:
         raise ValueError(f"Invalid frequency: {freq!r}. It must be longer than zero.")
     return ns
