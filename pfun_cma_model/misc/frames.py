@@ -12,16 +12,22 @@ now an ordinary column, and its name is passed to these helpers as ``index``.
 
 from __future__ import annotations
 
+import bz2
 import csv
+import gzip
 import io
 import json
+import lzma
 import math
 import re
+import tarfile
+import zipfile
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from contextlib import ExitStack, contextmanager
+from datetime import date, datetime, timedelta, timezone
 from html import escape as html_escape
-from os import PathLike
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from os import PathLike, fspath
+from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -69,14 +75,23 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # -- building tables --------------------------------------------------------
 
 
+_CONTAINERS = (Mapping, list, tuple, set, frozenset, np.ndarray)
+
+
 def _text_if_mixed(values: Any) -> Any:
     """A list that mixes text with other values is kept as text.
 
     polars would otherwise turn the cells that do not fit the first type into
     missing values without a word (``[100.0, "oops"]`` -> ``[100.0, null]``).
+
+    A list whose cells are dicts or lists is kept as a column of Python
+    objects, the way pandas held it. polars would give every dict the keys of
+    all the others (as nulls) and force the items of a list into one type.
     """
     if not isinstance(values, (list, tuple)):
         return values
+    if any(isinstance(v, _CONTAINERS) for v in values):
+        return pl.Series(list(values), dtype=pl.Object)
     has_text = any(isinstance(v, str) for v in values)
     if has_text and any(v is not None and not isinstance(v, str) for v in values):
         return pl.Series(
@@ -85,10 +100,147 @@ def _text_if_mixed(values: Any) -> Any:
     return values
 
 
+_TIME_UNITS = ("ms", "us", "ns")
+
+
+def _is_missing_time(value: Any) -> bool:
+    """None, NaN and NaT (pandas or NumPy) mark a missing time."""
+    if value is None:
+        return True
+    if isinstance(value, (np.datetime64, np.timedelta64)):
+        return bool(np.isnat(value))
+    try:
+        return bool(value != value)
+    except (TypeError, ValueError):
+        return False
+
+
+def _time_unit(value: Any) -> str:
+    """The polars time unit that holds ``value`` in full."""
+    if isinstance(value, (np.datetime64, np.timedelta64)):
+        return (
+            "ns"
+            if np.datetime_data(value.dtype)[0] in ("ns", "ps", "fs", "as")
+            else "us"
+        )
+    unit = getattr(
+        value, "unit", "us"
+    )  # pandas scalars say theirs; Python ones hold microseconds
+    return unit if unit in _TIME_UNITS else ("ms" if unit == "s" else "us")
+
+
+def _zone_name(tz: Any) -> str | None:
+    """The time zone's name in the time zone database; None for a bare UTC offset."""
+    if tz is timezone.utc:
+        return "UTC"
+    name = getattr(tz, "key", None) or getattr(tz, "zone", None)
+    return name if isinstance(name, str) and name else None
+
+
+def _from_ns(values: list, unit: str) -> pl.Series:
+    per_unit = {"ms": 1_000_000, "us": 1_000, "ns": 1}[unit]
+    return pl.Series(
+        [None if v is None else v // per_unit for v in values], dtype=pl.Int64
+    )
+
+
+def _datetime_column(values: Sequence) -> Any:
+    """A list of datetimes as a polars column, the same on every polars version.
+
+    Python datetimes, pandas Timestamps and NumPy ``datetime64`` values keep
+    their precision (nanoseconds included) and their time zone. polars has no
+    time zones that are a bare UTC offset: a whole-hour offset becomes the
+    fixed zone for it (``Etc/GMT+5`` for UTC-05:00), and any other offset, or
+    a mix of offsets, is passed on as ISO 8601 text, which keeps each offset
+    the way a pandas column did.
+    """
+    instants: list = []
+    zones = set()
+    unit = "ms"
+    for v in values:
+        if _is_missing_time(v):
+            instants.append(None)
+            continue
+        if isinstance(v, np.datetime64):
+            ns = int(v.astype("datetime64[ns]").astype(np.int64))
+            zones.add(None)
+        else:
+            gap = v - (_EPOCH if v.tzinfo is not None else _EPOCH.replace(tzinfo=None))
+            ns = (
+                (gap.days * 86_400 + gap.seconds) * 1_000_000 + gap.microseconds
+            ) * 1000
+            ns += getattr(v, "nanosecond", 0)
+            zones.add(v.tzinfo)
+        unit = max(unit, _time_unit(v), key=_TIME_UNITS.index)
+        instants.append(ns)
+    if zones == {None}:
+        return _from_ns(instants, unit).cast(pl.Datetime(unit))
+    if None in zones:
+        return values  # naive and aware times mixed: left to polars
+    names = {_zone_name(tz) for tz in zones}
+    if None in names:
+        offsets = {v.utcoffset() for v in values if not _is_missing_time(v)}
+        hours = offsets.pop() / timedelta(hours=1) if len(offsets) == 1 else None
+        if hours is None or hours != int(hours) or abs(hours) > 12:
+            return pl.Series(
+                [None if _is_missing_time(v) else v.isoformat() for v in values],
+                dtype=pl.String,
+            )
+        # one whole-hour offset: the fixed zone of that offset (signs are reversed in its name)
+        names = {"UTC" if hours == 0 else f"Etc/GMT{-int(hours):+d}"}
+    column = _from_ns(instants, unit).cast(pl.Datetime(unit, "UTC"))
+    if len(names) == 1 and names != {"UTC"}:
+        column = column.dt.convert_time_zone(names.pop())
+    return column
+
+
+def _duration_column(values: Sequence) -> pl.Series:
+    """A list of timedeltas as a polars column, nanoseconds included."""
+    spans: list = []
+    unit = "ms"
+    for v in values:
+        if _is_missing_time(v):
+            spans.append(None)
+            continue
+        if isinstance(v, np.timedelta64):
+            ns = int(v.astype("timedelta64[ns]").astype(np.int64))
+        else:
+            ns = ((v.days * 86_400 + v.seconds) * 1_000_000 + v.microseconds) * 1000
+            ns += getattr(v, "nanoseconds", 0)
+        unit = max(unit, _time_unit(v), key=_TIME_UNITS.index)
+        spans.append(ns)
+    return _from_ns(spans, unit).cast(pl.Duration(unit))
+
+
+def _temporal_if_times(values: Any) -> Any:
+    """Build datetime and timedelta lists by hand; anything else is returned as it is.
+
+    How polars reads pandas Timestamps and Timedeltas, time zones and
+    nanoseconds from a plain list differs between polars versions.
+    """
+    if not isinstance(values, (list, tuple)):
+        return values
+    first = next((v for v in values if not _is_missing_time(v)), None)
+    if isinstance(first, (datetime, np.datetime64)):
+        kinds: tuple = (datetime, np.datetime64)
+    elif isinstance(first, (timedelta, np.timedelta64)):
+        kinds = (timedelta, np.timedelta64)
+    else:
+        return values
+    if not all(isinstance(v, kinds) or _is_missing_time(v) for v in values):
+        return values
+    return (
+        _datetime_column(values) if kinds[0] is datetime else _duration_column(values)
+    )
+
+
 def _frame_from_columns(columns: Mapping) -> pl.DataFrame:
     try:
         return pl.DataFrame(
-            {name: _text_if_mixed(values) for name, values in columns.items()},
+            {
+                name: _text_if_mixed(_temporal_if_times(values))
+                for name, values in columns.items()
+            },
             strict=False,
         )
     except pl.exceptions.ShapeError as exc:
@@ -105,7 +257,10 @@ def as_frame(data: Any) -> pl.DataFrame:
     ``to_dict(orient="list")`` method.
 
     Columns of different lengths raise ``ValueError``. A column that mixes
-    text with numbers is kept as text.
+    text with numbers is kept as text. Datetimes and timedeltas (Python,
+    pandas or NumPy) keep their nanoseconds and their time zone. Times with a
+    bare UTC offset instead of a named zone get the fixed zone of a whole-hour
+    offset, and become ISO 8601 text otherwise.
     """
     if isinstance(data, pl.DataFrame):
         return data
@@ -124,6 +279,23 @@ def as_frame(data: Any) -> pl.DataFrame:
         return _frame_from_columns(data)
     if hasattr(data, "to_dict") and not isinstance(data, (list, tuple)):
         return _frame_from_columns(data.to_dict(orient="list"))
+    if (
+        isinstance(data, (list, tuple))
+        and len(data) > 0
+        and all(isinstance(row, Mapping) for row in data)
+        and any(
+            isinstance(v, (datetime, timedelta, np.datetime64, np.timedelta64))
+            for v in data[0].values()
+        )
+    ):
+        # records that hold times: built column by column, like a mapping
+        names: dict[Any, None] = {}
+        for row in data:
+            for name in row:
+                names.setdefault(name, None)
+        return _frame_from_columns(
+            {name: [row.get(name) for row in data] for name in names}
+        )
     return pl.DataFrame(data, strict=False)
 
 
@@ -173,6 +345,69 @@ class _RecordLines:
         return line
 
 
+_TAR_SUFFIXES = (".tar", ".tar.gz", ".tar.bz2", ".tar.xz")
+
+
+@contextmanager
+def _open_csv_text(path: str | PathLike | Any) -> Iterator[Iterable[str]]:
+    """Open a CSV file as text, unpacking it first if its name says it is compressed.
+
+    The compression is read from the end of the file name, as pandas does:
+    ``.gz``, ``.bz2``, ``.xz``, ``.zst``, and ``.zip`` or tar archives that
+    hold exactly one file. An open file (text or binary) is read as it is.
+    """
+    with ExitStack() as stack:
+        if hasattr(path, "read"):
+            sample = path.read(0)
+            if isinstance(sample, str):
+                yield path
+                return
+            raw: Any = path
+        else:
+            name = fspath(path).lower()
+            if name.endswith(_TAR_SUFFIXES):
+                archive = stack.enter_context(tarfile.open(path, "r:*"))
+                members = archive.getnames()
+                if len(members) == 0:
+                    raise ValueError(f"Zero files found in TAR archive {path}")
+                if len(members) > 1:
+                    raise ValueError(
+                        "Multiple files found in TAR archive. "
+                        f"Only one file per TAR archive: {members}"
+                    )
+                raw = archive.extractfile(members[0])
+            elif name.endswith(".gz"):
+                raw = gzip.open(path, "rb")
+            elif name.endswith(".bz2"):
+                raw = bz2.open(path, "rb")
+            elif name.endswith(".xz"):
+                raw = lzma.open(path, "rb")
+            elif name.endswith(".zip"):
+                archive = stack.enter_context(zipfile.ZipFile(path))
+                members = archive.namelist()
+                if len(members) == 0:
+                    raise ValueError(f"Zero files found in ZIP file {path}")
+                if len(members) > 1:
+                    raise ValueError(
+                        "Multiple files found in ZIP file. "
+                        f"Only one file per ZIP: {members}"
+                    )
+                raw = archive.open(members[0])
+            elif name.endswith(".zst"):
+                try:
+                    import zstandard
+                except ImportError as exc:
+                    raise ImportError(
+                        "`Import zstandard` failed.  "
+                        "Use pip or conda to install the zstandard package."
+                    ) from exc
+                raw = zstandard.open(path, "rb")
+            else:
+                raw = open(path, "rb")
+            stack.callback(raw.close)
+        yield io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
+
+
 def read_csv(path: str | PathLike) -> pl.DataFrame:
     """Read a CSV file into a polars DataFrame, as pandas.read_csv would.
 
@@ -180,11 +415,16 @@ def read_csv(path: str | PathLike) -> pl.DataFrame:
     treats as missing become nulls, blank lines are skipped, and blank or
     repeated column names are renamed the way pandas renames them. A column of
     whole numbers with missing cells is read as floats, as in pandas.
+
+    A compressed file is unpacked according to the end of its name (``.gz``,
+    ``.bz2``, ``.xz``, ``.zst``, a one-file ``.zip`` or tar archive), and an
+    open file object can be passed in place of a path. Web addresses are not
+    fetched.
     """
     kept = io.BytesIO()
     text = io.TextIOWrapper(kept, encoding="utf-8", newline="")
     writer = csv.writer(text, lineterminator="\n")
-    with open(path, newline="", encoding="utf-8-sig") as f:
+    with _open_csv_text(path) as f:
         lines = _RecordLines(f)
         first = True
         for record in csv.reader(lines):
@@ -293,6 +533,62 @@ def _json_str(value: str) -> str:
     return json.dumps(value).replace("/", "\\/")
 
 
+def _json_cell(value: Any) -> str:
+    """One value as a JSON token; dicts and lists are written as objects and arrays.
+
+    Follows ``DataFrame.to_json()`` for a column of Python objects: numbers
+    inside a container are formatted like any other, datetimes and dates are
+    milliseconds since the Unix epoch, timedeltas are milliseconds, and
+    anything else is written as its text.
+    """
+    if value is None:
+        return "null"
+    if isinstance(value, (bool, np.bool_)):
+        return "true" if value else "false"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        return json_float(float(value))
+    if isinstance(value, str):
+        return _json_str(value)
+    if isinstance(value, Mapping):
+        return (
+            "{"
+            + ",".join(
+                f"{_json_str(k if isinstance(k, str) else str(k))}:{_json_cell(v)}"
+                for k, v in value.items()
+            )
+            + "}"
+        )
+    if isinstance(value, (list, tuple, set, frozenset, np.ndarray, pl.Series)):
+        return "[" + ",".join(_json_cell(v) for v in value) + "]"
+    if isinstance(value, (np.datetime64, np.timedelta64)):
+        if np.isnat(value):
+            return "null"
+        unit = (
+            "datetime64[ms]" if isinstance(value, np.datetime64) else "timedelta64[ms]"
+        )
+        return str(int(value.astype(unit).astype(np.int64)))
+    if isinstance(value, datetime):
+        if value != value:  # pandas NaT
+            return "null"
+        gap = value - (
+            _EPOCH if value.tzinfo is not None else _EPOCH.replace(tzinfo=None)
+        )
+        return str((gap.days * 86_400 + gap.seconds) * 1000 + gap.microseconds // 1000)
+    if isinstance(value, date):
+        return str((value - _EPOCH.date()).days * 86_400_000)
+    if isinstance(value, timedelta):
+        if value != value:
+            return "null"
+        return str(
+            (value.days * 86_400 + value.seconds) * 1000 + value.microseconds // 1000
+        )
+    if isinstance(value, (bytes, bytearray)):
+        return _json_str(bytes(value).decode("utf-8", "replace"))
+    return _json_str(str(value))
+
+
 def _json_values(series: pl.Series) -> list[str]:
     """One JSON token per value of a column."""
     dtype = series.dtype
@@ -313,19 +609,7 @@ def _json_values(series: pl.Series) -> list[str]:
         ]
     if dtype == pl.Null:
         return ["null"] * len(series)
-    out = []
-    for v in series.to_list():
-        if v is None:
-            out.append("null")
-        elif isinstance(v, bool):
-            out.append("true" if v else "false")
-        elif isinstance(v, float):
-            out.append(json_float(v))
-        elif isinstance(v, int):
-            out.append(str(v))
-        else:
-            out.append(_json_str(str(v)))
-    return out
+    return [_json_cell(v) for v in series.to_list()]
 
 
 def _json_keys(series: pl.Series) -> list[str]:
@@ -484,6 +768,45 @@ def _display_floats(values: list[float | None], digits: int = 6) -> list[str]:
     return [x.strip() for x in texts]
 
 
+_DISPLAY_ESCAPES = {"\t": "\\t", "\n": "\\n", "\r": "\\r"}
+
+
+def _display_object(
+    value: Any, depth: int = 0, quote: bool = False, escape: bool = True
+) -> str:
+    """Text of a cell the way pandas displays a Python object.
+
+    Lists, tuples, sets and dicts are written out item by item (text inside a
+    dict is quoted, text inside a list is not), three levels deep and at most
+    a hundred items each.
+    """
+    if isinstance(value, Mapping) and depth < 3:
+        pairs = [
+            f"{_display_object(k, depth + 1, True, False)}: "
+            f"{_display_object(v, depth + 1, True, False)}"
+            for k, v in list(value.items())[:100]
+        ]
+        return "{" + ", ".join(pairs) + (", ..." if len(value) > 100 else "") + "}"
+    if isinstance(value, (list, tuple, set, frozenset, np.ndarray)) and depth < 3:
+        items = [
+            _display_object(v, depth + 1, quote, escape)
+            for v, _ in zip(value, range(100))
+        ]
+        body = ", ".join(items)
+        if len(value) > 100:
+            body += ", ..."
+        elif isinstance(value, tuple) and len(value) == 1:
+            body += ","
+        if isinstance(value, (set, frozenset)):
+            return "{" + body + "}"
+        return f"[{body}]" if hasattr(value, "__setitem__") else f"({body})"
+    text = str(value)
+    if escape:
+        for char, shown in _DISPLAY_ESCAPES.items():
+            text = text.replace(char, shown)
+    return f"'{text}'" if quote and isinstance(value, str) else text
+
+
 def _display_cells(series: pl.Series) -> list[str]:
     dtype = series.dtype
     if dtype.is_float():
@@ -503,8 +826,12 @@ def _display_cells(series: pl.Series) -> list[str]:
             text = "True" if v else "False"
         elif isinstance(v, datetime):
             text = v.isoformat(sep=" ")
+        elif isinstance(v, float):
+            # a number among Python objects: six decimals, trailing zeros dropped
+            text = "NaN" if v != v else f"{v:.6f}".rstrip("0")
+            text += "0" if text.endswith(".") else ""
         else:
-            text = str(v).replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+            text = _display_object(v)
         out.append(text)
     return out
 

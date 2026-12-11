@@ -267,6 +267,17 @@ class CMAPlotConfig:
         #: tables keeps its name from `df` and gets a `_soln` suffix from `soln`.
         shared = [c for c in soln.columns if c in df.columns and c != X_COLUMN]
         soln = soln.rename({c: f"{c}_soln" for c in shared})
+        #: whole-number times (t = 0, 12, 24) meet the solution's decimal hours:
+        #: polars joins only keys of one type, so both become the wider one
+        left_type, right_type = df.schema[X_COLUMN], soln.schema[X_COLUMN]
+        if left_type != right_type and left_type.is_numeric() and right_type.is_numeric():
+            wider = (
+                pl.Float64
+                if left_type.is_float() or right_type.is_float()
+                else pl.Int64
+            )
+            df = df.with_columns(pl.col(X_COLUMN).cast(wider))
+            soln = soln.with_columns(pl.col(X_COLUMN).cast(wider))
         df = (
             df.with_row_index("__left")
             .join(

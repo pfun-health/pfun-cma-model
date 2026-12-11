@@ -113,7 +113,9 @@ def _epoch_ns(values: Any) -> ndarray:
             stamp, nanos = _parse_iso(v)
             out.append(_utc_micros(stamp) * 1000 + nanos)
         else:
-            out.append(_utc_micros(_to_datetimes([v])[0]) * 1000)  # type: ignore[arg-type]
+            #: a pandas Timestamp also carries nanoseconds
+            nanos = getattr(v, "nanosecond", 0) if isinstance(v, datetime) else 0
+            out.append(_utc_micros(_to_datetimes([v])[0]) * 1000 + nanos)  # type: ignore[arg-type]
     return array(out, dtype=np.int64)
 
 
@@ -545,6 +547,12 @@ def format_data(
         columns["systemTime"] = columns["ts_utc"]
     if "displayTime" not in columns:
         columns["displayTime"] = columns["ts_local"]
+    #: a missing time stops the formatting, with the errors the pandas version gave
+    display = columns["displayTime"]
+    if tz_offset is None and len(display) > 0 and display[0] is None:
+        raise ValueError("NaTType does not support utcoffset")
+    if columns["systemTime"].null_count() > 0:
+        raise AttributeError("'NaTType' object has no attribute 'components'")
     #: input time (utc, tz-aware)
     time_ns = _time_ns(columns["systemTime"])
     #: compute the tz_offset if not given
