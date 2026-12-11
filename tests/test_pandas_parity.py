@@ -4,7 +4,10 @@ Each expected value or error here is what the pandas version of the package
 gave for the same input.
 """
 
+import gc
+import io
 import json
+import pickle
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -19,7 +22,17 @@ from pfun_cma_model.engine.data_utils import (
     to_decimal_secs,
 )
 from pfun_cma_model.engine.fit import estimate_mealtimes
-from pfun_cma_model.misc.frames import as_frame, read_csv, to_csv, to_html, to_json
+from pfun_cma_model.misc.frames import (
+    NanoDatetime,
+    NanoTimedelta,
+    as_frame,
+    normalized_dict,
+    read_csv,
+    to_csv,
+    to_html,
+    to_json,
+    to_markdown,
+)
 
 HOURLY = [f"2024-01-01T0{h}:00:00+00:00" for h in range(6)]
 
@@ -642,3 +655,337 @@ def test_csv_and_html_show_nested_cells_as_pandas_did():
     assert "<td>{'value': 1, 'f': 0.5}</td>" in html
     assert "<td>[1, a, None]</td>" in html
     assert "<td>0.333333</td>" in html
+
+
+# -- rows and records -------------------------------------------------------
+
+
+def test_as_frame_reads_records_like_the_same_data_in_columns():
+    records = [{"c": {"value": 1}}, {"c": {"other": 2}}]
+    frame = as_frame(records)
+    assert to_json(frame) == '{"c":{"0":{"value":1},"1":{"other":2}}}'
+    assert to_json(frame, orient="records") == '[{"c":{"value":1}},{"c":{"other":2}}]'
+    assert to_json(frame) == to_json(as_frame({"c": [r["c"] for r in records]}))
+    # lists keep their own items too
+    assert to_json(as_frame([{"a": [1, "x"]}, {"a": [2.5]}])) == (
+        '{"a":{"0":[1,"x"],"1":[2.5]}}'
+    )
+
+
+def test_as_frame_fills_keys_a_record_lacks_and_keeps_their_first_order():
+    frame = as_frame([{"a": 1, "b": "x"}, {"a": 2}, {"b": "z", "c": 1.5}])
+    assert frame.columns == ["a", "b", "c"]
+    assert to_json(frame) == (
+        '{"a":{"0":1.0,"1":2.0,"2":null},"b":{"0":"x","1":null,"2":"z"},'
+        '"c":{"0":null,"1":null,"2":1.5}}'
+    )
+    # a key that first appears after many records is still a column
+    late = as_frame([{"a": i} for i in range(150)] + [{"a": 1, "late": 2}])
+    assert late.columns == ["a", "late"]
+
+
+def test_as_frame_reads_whole_numbers_with_gaps_as_floats():
+    assert to_json(as_frame({"a": [1, None]})) == '{"a":{"0":1.0,"1":null}}'
+    assert to_csv(as_frame([{"a": 1, "k": "x"}, {"a": None, "k": "y"}])) == (
+        "a,k\n1.0,x\n,y\n"
+    )
+    assert as_frame({"a": [1, 2]})["a"].dtype == pl.Int64
+
+
+def test_as_frame_reads_lists_of_rows_and_of_plain_values():
+    assert to_json(as_frame([[1, 2], [3, 4]])) == (
+        '{"0":{"0":1,"1":3},"1":{"0":2,"1":4}}'
+    )
+    assert to_json(as_frame([(1, "a"), (3, "b")])) == (
+        '{"0":{"0":1,"1":3},"1":{"0":"a","1":"b"}}'
+    )
+    assert to_json(as_frame([1, 2, 3])) == '{"0":{"0":1,"1":2,"2":3}}'
+    # a short row is padded, as pandas padded it
+    assert as_frame([["x", 1.5], ["y"]]).rows() == [("x", 1.5), ("y", None)]
+
+
+@pytest.mark.parametrize("data", [{"time": HOURLY[0], "value": 1.0}, {"a": None}])
+def test_as_frame_wants_rows_for_a_mapping_of_plain_values(data):
+    with pytest.raises(ValueError, match="If using all scalar values"):
+        as_frame(data)
+
+
+@pytest.mark.parametrize(
+    "data, status, error",
+    [
+        ({"time": HOURLY[0], "value": 1.0}, 400, "ValueError"),
+        ({"time": list(range(6)), "value": [1.0] * 6}, 400, "ValueError"),
+        ({"time": [[t] for t in HOURLY], "value": [1.0] * 6}, 400, "ValueError"),
+        ({"time": [{"a": 1}] * 6, "value": [1.0] * 6}, 400, "ValueError"),
+        ({"time": [True] * 6, "value": [1.0] * 6}, 500, "TypeError"),
+        ({"time": HOURLY, "value": [{"a": 1}] * 6}, 500, "TypeError"),
+        ({"time": HOURLY, "value": [[1.0]] * 6}, 400, "ValueError"),
+        ({"time": HOURLY, "value": [None] * 6}, 500, "TypeError"),
+        (
+            json.dumps([[t, 1.0] if i else [t] for i, t in enumerate(HOURLY)]),
+            500,
+            "RuntimeError",
+        ),
+    ],
+)
+def test_fit_route_keeps_its_answers_for_unreadable_tables(data, status, error):
+    from fastapi.testclient import TestClient
+
+    from pfun_cma_model.app import app
+
+    client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000))
+    config = json.dumps({"N": 3})
+    response = client.post("/model/fit", json={"data": data, "config": config})
+    assert response.status_code == status
+    assert response.json()["exception_type"] == error
+
+
+# -- streams the caller owns ------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["bytes", "text", "rb", "r"])
+def test_read_csv_leaves_the_callers_stream_open(tmp_path, mode):
+    content = "a,b\n1,2\n3,4\n"
+    path = tmp_path / "t.csv"
+    path.write_text(content)
+    handle = {
+        "bytes": lambda: io.BytesIO(content.encode()),
+        "text": lambda: io.StringIO(content),
+        "rb": lambda: open(path, "rb"),
+        "r": lambda: open(path, "r"),
+    }[mode]()
+    with handle:
+        assert read_csv(handle).rows() == [(1, 2), (3, 4)]
+        gc.collect()
+        assert not handle.closed
+        assert handle.tell() == len(content) and not handle.read()
+        handle.seek(0)
+        assert read_csv(handle).height == 2  # and it can be read again
+
+
+# -- times written out ------------------------------------------------------
+
+
+def _stamps(values: list, unit: str = "ns", zone: str | None = "UTC") -> pl.Series:
+    column = pl.Series("time", values, dtype=pl.Int64).cast(pl.Datetime(unit))
+    if zone is None:
+        return column
+    return column.dt.replace_time_zone("UTC").dt.convert_time_zone(zone)
+
+
+NANO_TIMES = [1704067200851166499, 1704067500000000001, None]
+
+
+def test_normalized_dict_keeps_nanoseconds():
+    frame = pl.DataFrame({"time": _stamps(NANO_TIMES), "G": [1.0, 2.0, 3.0]})
+    cells = normalized_dict(frame)
+    first = cells["time.0"][0]
+    assert isinstance(first, datetime) and first.nanosecond == 499
+    assert first.isoformat() == "2024-01-01T00:00:00.851166499+00:00"
+    assert str(first) == "2024-01-01 00:00:00.851166499+00:00"
+    assert cells["time.1"][0].isoformat() == "2024-01-01T00:05:00.000000001+00:00"
+    assert cells["time.2"][0] is None
+    # in another zone, and as row labels
+    york = pl.DataFrame(
+        {"time": _stamps(NANO_TIMES[:2], zone="America/New_York"), "G": [1.0, 2.0]}
+    )
+    assert normalized_dict(york)["time.0"][0].isoformat() == (
+        "2023-12-31T19:00:00.851166499-05:00"
+    )
+    assert list(normalized_dict(york, index="time")) == [
+        "G.2023-12-31 19:00:00.851166499-05:00",
+        "G.2023-12-31 19:05:00.000000001-05:00",
+    ]
+    # whole microseconds are plain datetimes, as before
+    micro = pl.DataFrame({"time": _stamps([1704067200851166], unit="us")})
+    assert type(normalized_dict(micro)["time.0"][0]) is datetime
+
+
+def test_fit_result_tables_are_dumped_with_their_nanoseconds():
+    records = {
+        "time": [
+            "2024-01-01T00:00:00.730570673Z",
+            "2024-01-01T00:00:00.781523107+00:00",
+            "2024-01-01T00:00:02.432903953Z",
+        ],
+        "value": [80.0, 85.0, 90.0],
+    }
+    # what CMAFitResult.model_dump() does with its formatted_data table
+    dump = normalized_dict(format_data(records, N=3), index="t", keep_index_column=True)
+    times = {k: v[0] for k, v in dump.items() if k.startswith("time.")}
+    assert {k: v.isoformat() for k, v in times.items()} == {
+        "time.0.0": "2024-01-01T00:00:00+00:00",
+        "time.0.0002777776221621982": "2024-01-01T00:00:00.851166499+00:00",
+        "time.0.0005555555555555556": "2024-01-01T00:00:01.702332998+00:00",
+    }
+    assert [v.nanosecond for v in times.values()] == [0, 499, 998]
+
+
+def test_csv_html_and_markdown_keep_nanoseconds_and_time_zones():
+    frame = pl.DataFrame({"time": _stamps(NANO_TIMES), "G": [1.0, 2.0, 3.0]})
+    assert to_csv(frame) == (
+        "time,G\n2024-01-01 00:00:00.851166499+00:00,1.0\n"
+        "2024-01-01 00:05:00.000000001+00:00,2.0\n,3.0\n"
+    )
+    html = to_html(frame)
+    assert "<td>2024-01-01 00:00:00.851166499+00:00</td>" in html
+    assert "<td>NaT</td>" in html
+    assert to_markdown(frame) == (
+        "| time                                |   G |\n"
+        "|:------------------------------------|----:|\n"
+        "| 2024-01-01 00:00:00.851166499+00:00 |   1 |\n"
+        "| 2024-01-01 00:05:00.000000001+00:00 |   2 |\n"
+        "| NaT                                 |   3 |"
+    )
+    york = pl.DataFrame(
+        {"time": _stamps(NANO_TIMES, zone="America/New_York"), "G": [1.0, 2.0, 3.0]}
+    )
+    assert to_csv(york).splitlines()[1] == "2023-12-31 19:00:00.851166499-05:00,1.0"
+    # a value in a zone shows only the digits it has
+    micro = pl.DataFrame(
+        {
+            "time": _stamps([1704067200851166, 1704067500000000], unit="us"),
+            "G": [1.0, 2.0],
+        }
+    )
+    assert to_csv(micro) == (
+        "time,G\n2024-01-01 00:00:00.851166+00:00,1.0\n2024-01-01 00:05:00+00:00,2.0\n"
+    )
+
+
+def test_csv_and_html_write_a_column_without_a_zone_all_alike():
+    nano = pl.DataFrame(
+        {
+            "time": _stamps([1704067200851166499, 1704067500000000000], zone=None),
+            "G": [1.0, 2.0],
+        }
+    )
+    assert to_csv(nano) == (
+        "time,G\n2024-01-01 00:00:00.851166499,1.0\n2024-01-01 00:05:00.000000000,2.0\n"
+    )
+    assert "<td>2024-01-01 00:05:00.000000000</td>" in to_html(nano)
+    assert "| 2024-01-01 00:05:00           |" in to_markdown(nano)  # one by one here
+    milli = pl.DataFrame(
+        {
+            "time": _stamps([1704067200500, 1704067500000, None], "ms", None),
+            "G": [1.0, 2.0, 3.0],
+        }
+    )
+    assert to_csv(milli) == (
+        "time,G\n2024-01-01 00:00:00.500,1.0\n2024-01-01 00:05:00.000,2.0\n,3.0\n"
+    )
+    days = pl.DataFrame(
+        {
+            "time": _stamps([1704067200000, 1710028800000, None], "ms", None),
+            "G": [1.0, 2.0, 3.0],
+        }
+    )
+    assert to_csv(days) == "time,G\n2024-01-01,1.0\n2024-03-10,2.0\n,3.0\n"
+    assert "<td>2024-03-10</td>" in to_html(days) and "<td>NaT</td>" in to_html(days)
+
+
+def test_durations_are_written_as_pandas_wrote_them():
+    spans = pl.Series("d", [1_000_000_001, 3_600_000_000_000, None], dtype=pl.Int64)
+    frame = pl.DataFrame({"d": spans.cast(pl.Duration("ns")), "G": [1.0, 2.0, 3.0]})
+    assert to_csv(frame) == (
+        "d,G\n0 days 00:00:01.000000001,1.0\n0 days 01:00:00,2.0\n,3.0\n"
+    )
+    assert "<td>0 days 00:00:01.000000001</td>" in to_html(frame)
+    assert "| 0 days 00:00:01.000000001 |   1 |" in to_markdown(frame)
+    assert "| NaT                       |   3 |" in to_markdown(frame)
+    cell = normalized_dict(frame)["d.0"][0]
+    assert isinstance(cell, timedelta) and cell.nanoseconds == 1
+    assert str(cell) == "0 days 00:00:01.000000001"
+    whole = pl.Series("d", [172_800_000, None, 0], dtype=pl.Int64).cast(
+        pl.Duration("ms")
+    )
+    days = pl.DataFrame({"d": whole, "G": [1.0, 2.0, 3.0]})
+    assert to_csv(days) == "d,G\n2 days,1.0\n,2.0\n0 days,3.0\n"
+    assert "<td>2 days</td>" in to_html(days) and "<td>NaT</td>" in to_html(days)
+
+
+def test_to_json_writes_a_missing_row_label():
+    frame = pl.DataFrame(
+        {"time": _stamps([1704067200851166499, None]), "x": [1.0, 2.0]}
+    )
+    assert to_json(frame, index="time") == '{"x":{"1704067200851":1.0,"null":2.0}}'
+    assert list(normalized_dict(frame, index="time")) == [
+        "x.2024-01-01 00:00:00.851166499+00:00",
+        "x.NaT",
+    ]
+    numbers = pl.DataFrame({"k": [1.5, None], "x": [1.0, 2.0]})
+    assert to_json(numbers, index="k") == '{"x":{"1.5":1.0,"nan":2.0}}'
+
+
+def test_nano_datetime_and_timedelta_compare_and_copy_with_their_nanoseconds():
+    base = datetime(2024, 1, 1, 0, 0, 0, 851166, tzinfo=timezone.utc)
+    stamp = NanoDatetime.of(base, 499)
+    assert stamp != base and stamp > base and not stamp < base
+    assert stamp == NanoDatetime.of(base, 499) and hash(stamp) == hash(
+        NanoDatetime.of(base, 499)
+    )
+    assert stamp < NanoDatetime.of(base, 500) < base + timedelta(microseconds=1)
+    assert stamp.isoformat(timespec="seconds") == "2024-01-01T00:00:00+00:00"
+    assert (
+        stamp.isoformat(timespec="nanoseconds") == "2024-01-01T00:00:00.851166499+00:00"
+    )
+    assert stamp.year == 2024 and stamp.utcoffset() == timedelta(0)
+    copy = pickle.loads(pickle.dumps(stamp))
+    assert copy == stamp and copy.nanosecond == 499
+    span = NanoTimedelta.of(timedelta(seconds=1), 1)
+    assert span != timedelta(seconds=1) and span > timedelta(seconds=1)
+    assert span.total_nanoseconds() == 1_000_000_001
+    assert pickle.loads(pickle.dumps(span)) == span
+
+
+def test_times_before_1970_and_negative_spans_keep_their_nanoseconds():
+    counts = [-1, -1001, -86_400_000_000_001, 1, None]
+    frame = pl.DataFrame(
+        {
+            "t": pl.Series(counts, dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+            "d": pl.Series(counts, dtype=pl.Int64).cast(pl.Duration("ns")),
+        }
+    )
+    cells = normalized_dict(frame)
+    times = [cells[f"t.{i}"][0] for i in range(5)]
+    assert [None if v is None else (v.isoformat(), v.nanosecond) for v in times] == [
+        ("1969-12-31T23:59:59.999999999+00:00", 999),
+        ("1969-12-31T23:59:59.999998999+00:00", 999),
+        ("1969-12-30T23:59:59.999999999+00:00", 999),
+        ("1970-01-01T00:00:00.000000001+00:00", 1),
+        None,
+    ]
+    spans = [cells[f"d.{i}"][0] for i in range(5)]
+    assert [
+        None if v is None else (v.days, v.seconds, v.microseconds, v.nanoseconds)
+        for v in spans
+    ] == [
+        (-1, 86399, 999999, 999),
+        (-1, 86399, 999998, 999),
+        (-2, 86399, 999999, 999),
+        (0, 0, 0, 1),
+        None,
+    ]
+    assert [None if v is None else str(v) for v in spans] == [
+        "-1 days +23:59:59.999999999",
+        "-1 days +23:59:59.999998999",
+        "-2 days +23:59:59.999999999",
+        "0 days 00:00:00.000000001",
+        None,
+    ]
+
+
+# -- numbers written out ----------------------------------------------------
+
+
+def test_to_csv_writes_single_precision_floats_with_their_own_digits():
+    values = pl.Series("v", [0.1, 1234567.0, 123456.789, None], dtype=pl.Float32)
+    frame = pl.DataFrame({"v": values, "k": ["a", "b", "c", "d"]})
+    assert to_csv(frame) == "v,k\n0.1,a\n1.234567e+06,b\n123456.79,c\n,d\n"
+
+
+def test_to_html_keeps_plain_notation_for_a_twelve_character_number():
+    frame = pl.DataFrame({"v": [100.0, 123456.789, 16777217.0, 0.1]})
+    html = to_html(frame)
+    for cell in ("100.000", "123456.789", "16777217.000", "0.100"):
+        assert f"<td>{cell}</td>" in html

@@ -61,6 +61,11 @@ def _to_datetimes(values: Any) -> List[Optional[datetime]]:
             values = values.to_list()
         elif isinstance(values.dtype, (pl.Datetime, pl.Date)):
             values = values.to_list()
+        elif values.dtype.is_numeric() or values.dtype == pl.Object:
+            #: numbers, lists and dicts are values that failed to parse (ValueError,
+            #: so HTTP 400), as they were for pandas; other types are a TypeError
+            first = next((v for v in values.to_list() if v is not None), None)
+            raise ValueError(f"Time data {first} is not ISO8601 format")
         else:
             raise TypeError(
                 f"expected a column of datetimes or ISO 8601 text, got {values.dtype}"
@@ -79,8 +84,10 @@ def _to_datetimes(values: Any) -> List[Optional[datetime]]:
             out.append(datetime(v.year, v.month, v.day))
         elif isinstance(v, str):
             out.append(_parse_iso(v)[0])
-        else:
+        elif isinstance(v, (bool, np.bool_)):
             raise TypeError(f"cannot read {v!r} as a datetime")
+        else:
+            raise ValueError(f"Time data {v} is not ISO8601 format")
     return out
 
 
@@ -141,6 +148,14 @@ def _float_column(series: pl.Series) -> ndarray:
         return array(
             [nan if v is None else float(v) for v in series.to_list()], dtype=float
         )
+    if series.dtype == pl.Object:
+        #: cells that are Python objects: NumPy converts them one by one, and
+        #: raises TypeError for a dict and ValueError for a list, as it did
+        #: for the pandas column
+        cells = np.empty(len(series), dtype=object)
+        for i, v in enumerate(series.to_list()):
+            cells[i] = nan if v is None else v
+        return cells.astype(float)
     try:
         return series.cast(pl.Float64).to_numpy().astype(float)
     except pl.exceptions.PolarsError as exc:
@@ -571,6 +586,13 @@ def format_data(
     )  # raises ValueError for text that is no number
     #: the readings are averaged below, which text (even numeric text) does not support
     _reject_text(columns["value"], "mean")
+    if columns["value"].dtype == pl.Null:
+        #: nothing but missing values: pandas held these as Python objects,
+        #: which NumPy refused to interpolate (TypeError, not ValueError)
+        raise TypeError(
+            "Cannot cast array data from dtype('O') to dtype('float64') "
+            "according to the rule 'safe'"
+        )
     g_units = guess_glucose_units(gvalues)
     gvalues_normed = normalize_glucose(gvalues, g_units)
     #: sort by time

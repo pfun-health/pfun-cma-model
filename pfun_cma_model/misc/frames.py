@@ -19,6 +19,7 @@ import io
 import json
 import lzma
 import math
+import operator
 import re
 import tarfile
 import zipfile
@@ -33,6 +34,8 @@ import numpy as np
 import polars as pl
 
 __all__ = [
+    "NanoDatetime",
+    "NanoTimedelta",
     "as_frame",
     "hours_to_duration_ns",
     "json_float",
@@ -234,9 +237,17 @@ def _temporal_if_times(values: Any) -> Any:
     )
 
 
+_SCALARS = (str, bytes, int, float, bool, datetime, date, timedelta, np.generic)
+
+
 def _frame_from_columns(columns: Mapping) -> pl.DataFrame:
+    if len(columns) > 0 and all(
+        v is None or isinstance(v, _SCALARS) for v in columns.values()
+    ):
+        # one value per column and no row labels: the error pandas gave
+        raise ValueError("If using all scalar values, you must pass an index")
     try:
-        return pl.DataFrame(
+        df = pl.DataFrame(
             {
                 name: _text_if_mixed(_temporal_if_times(values))
                 for name, values in columns.items()
@@ -246,6 +257,41 @@ def _frame_from_columns(columns: Mapping) -> pl.DataFrame:
     except pl.exceptions.ShapeError as exc:
         # the error (and so the HTTP 400) that pandas gave for ragged columns
         raise ValueError("All arrays must be of the same length") from exc
+    #: a list of whole numbers with gaps was a float column in pandas (1.0, not 1)
+    gaps = [
+        name
+        for name, values in columns.items()
+        if isinstance(values, (list, tuple))
+        and df[name].dtype.is_integer()
+        and df[name].null_count() > 0
+    ]
+    return df.with_columns(pl.col(gaps).cast(pl.Float64)) if gaps else df
+
+
+def _columns_of_rows(rows: Sequence) -> dict | None:
+    """The columns of a list of rows, or None if the rows are not all of one kind.
+
+    Records (mappings) give one column per key, in the order the keys first
+    appear, with None where a record lacks a key. Rows that are lists or
+    tuples give columns named "0", "1", ..., short rows padded with None. A
+    list of plain values is one column named "0". This is how pandas read
+    each of these.
+    """
+    if all(isinstance(row, Mapping) for row in rows):
+        names: dict[Any, None] = {}
+        for row in rows:
+            for name in row:
+                names.setdefault(name, None)
+        return {name: [row.get(name) for row in rows] for name in names}
+    if all(isinstance(row, (list, tuple)) for row in rows):
+        width = max(len(row) for row in rows)
+        return {
+            str(i): [row[i] if i < len(row) else None for row in rows]
+            for i in range(width)
+        }
+    if all(row is None or isinstance(row, _SCALARS) for row in rows):
+        return {"0": list(rows)}
+    return None
 
 
 def as_frame(data: Any) -> pl.DataFrame:
@@ -253,11 +299,15 @@ def as_frame(data: Any) -> pl.DataFrame:
 
     Accepts a polars DataFrame (returned as is), a mapping of column name to
     values, a mapping of column name to ``{row label: value}`` (the shape of
-    ``DataFrame.to_json()``), a list of records, or any table object with a
+    ``DataFrame.to_json()``), a list of records, a list of rows (lists or
+    tuples, giving columns named "0", "1", ...), or any table object with a
     ``to_dict(orient="list")`` method.
 
-    Columns of different lengths raise ``ValueError``. A column that mixes
-    text with numbers is kept as text. Datetimes and timedeltas (Python,
+    A list of records gives the same table as the same data passed column by
+    column. Columns of different lengths raise ``ValueError``, and so does a
+    mapping with one plain value per column. A column that mixes text with
+    numbers is kept as text, and a list of whole numbers with missing values
+    becomes a float column. Datetimes and timedeltas (Python,
     pandas or NumPy) keep their nanoseconds and their time zone. Times with a
     bare UTC offset instead of a named zone get the fixed zone of a whole-hour
     offset, and become ISO 8601 text otherwise.
@@ -279,23 +329,13 @@ def as_frame(data: Any) -> pl.DataFrame:
         return _frame_from_columns(data)
     if hasattr(data, "to_dict") and not isinstance(data, (list, tuple)):
         return _frame_from_columns(data.to_dict(orient="list"))
-    if (
-        isinstance(data, (list, tuple))
-        and len(data) > 0
-        and all(isinstance(row, Mapping) for row in data)
-        and any(
-            isinstance(v, (datetime, timedelta, np.datetime64, np.timedelta64))
-            for v in data[0].values()
-        )
-    ):
-        # records that hold times: built column by column, like a mapping
-        names: dict[Any, None] = {}
-        for row in data:
-            for name in row:
-                names.setdefault(name, None)
-        return _frame_from_columns(
-            {name: [row.get(name) for row in data] for name in names}
-        )
+    if isinstance(data, (list, tuple)) and len(data) > 0:
+        # rows are built column by column, so every shape reads its cells the same way
+        columns = _columns_of_rows(data)
+        if columns is not None:
+            if len(columns) == 0:
+                return pl.DataFrame()  # records without keys, or empty rows
+            return _frame_from_columns(columns)
     return pl.DataFrame(data, strict=False)
 
 
@@ -354,7 +394,8 @@ def _open_csv_text(path: str | PathLike | Any) -> Iterator[Iterable[str]]:
 
     The compression is read from the end of the file name, as pandas does:
     ``.gz``, ``.bz2``, ``.xz``, ``.zst``, and ``.zip`` or tar archives that
-    hold exactly one file. An open file (text or binary) is read as it is.
+    hold exactly one file. An open file (text or binary) is read as it is,
+    and is left open.
     """
     with ExitStack() as stack:
         if hasattr(path, "read"):
@@ -405,7 +446,13 @@ def _open_csv_text(path: str | PathLike | Any) -> Iterator[Iterable[str]]:
             else:
                 raw = open(path, "rb")
             stack.callback(raw.close)
-        yield io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
+        text = io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
+        try:
+            yield text
+        finally:
+            # the wrapper would close ``raw`` when it is thrown away; a stream
+            # the caller passed in stays open, as it did with pandas
+            text.detach()
 
 
 def read_csv(path: str | PathLike) -> pl.DataFrame:
@@ -484,6 +531,246 @@ def timedelta_str(nanoseconds: int) -> str:
 
 def _duration_ns(series: pl.Series) -> list[int | None]:
     return series.cast(pl.Duration("ns")).cast(pl.Int64).to_list()
+
+
+def _nano_order(base: type, attr: str, compare: Any, a: Any, b: Any) -> Any:
+    """Compare two times, looking at the nanoseconds only when the rest is equal."""
+    if not isinstance(b, base):
+        return NotImplemented
+    if base.__eq__(a, b):
+        return compare(getattr(a, attr, 0), getattr(b, attr, 0))
+    return getattr(base, f"__{compare.__name__}__")(a, b)
+
+
+class NanoDatetime(datetime):
+    """A datetime that also holds the nanoseconds below its microsecond.
+
+    A Python datetime stops at microseconds. Tables keep nanoseconds, and
+    pandas handed them out in its ``Timestamp``; this is the part of that
+    which callers relied on: the ``nanosecond`` attribute (0 to 999), all nine
+    digits in ``str()`` and ``isoformat()``, and equality and order that take
+    the nanoseconds into account. Arithmetic works to the microsecond.
+    """
+
+    nanosecond: int
+
+    def __new__(cls, *args: Any, nanosecond: int = 0, **kwargs: Any):
+        self = super().__new__(cls, *args, **kwargs)
+        self.nanosecond = nanosecond
+        return self
+
+    @classmethod
+    def of(cls, value: datetime, nanosecond: int) -> "NanoDatetime":
+        """``value`` with ``nanosecond`` more nanoseconds (0 to 999)."""
+        return cls(
+            value.year,
+            value.month,
+            value.day,
+            value.hour,
+            value.minute,
+            value.second,
+            value.microsecond,
+            value.tzinfo,
+            fold=value.fold,
+            nanosecond=nanosecond,
+        )
+
+    def isoformat(self, sep: str = "T", timespec: str = "auto") -> str:
+        if timespec == "nanoseconds" or (timespec == "auto" and self.nanosecond):
+            text = super().isoformat(sep, "microseconds")
+            return f"{text[:26]}{self.nanosecond:03d}{text[26:]}"
+        return super().isoformat(sep, timespec)
+
+    def __str__(self) -> str:
+        return self.isoformat(sep=" ")
+
+    def __repr__(self) -> str:
+        return f"{super().__repr__()[:-1]}, nanosecond={self.nanosecond})"
+
+    def __reduce_ex__(self, protocol: Any):
+        plain = datetime.combine(self.date(), self.timetz())
+        return (NanoDatetime.of, (plain, self.nanosecond))
+
+    def __eq__(self, other: object) -> bool:
+        return _nano_order(datetime, "nanosecond", operator.eq, self, other)
+
+    def __ne__(self, other: object) -> bool:
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
+
+    def __lt__(self, other: Any) -> bool:
+        return _nano_order(datetime, "nanosecond", operator.lt, self, other)
+
+    def __le__(self, other: Any) -> bool:
+        return _nano_order(datetime, "nanosecond", operator.le, self, other)
+
+    def __gt__(self, other: Any) -> bool:
+        return _nano_order(datetime, "nanosecond", operator.gt, self, other)
+
+    def __ge__(self, other: Any) -> bool:
+        return _nano_order(datetime, "nanosecond", operator.ge, self, other)
+
+    def __hash__(self) -> int:
+        plain = (
+            super().__hash__()
+        )  # equal to a plain datetime when it has no nanoseconds
+        return hash((plain, self.nanosecond)) if self.nanosecond else plain
+
+
+class NanoTimedelta(timedelta):
+    """A timedelta that also holds the nanoseconds below its microsecond.
+
+    The counterpart of :class:`NanoDatetime` for durations: ``nanoseconds``
+    (0 to 999) is the part a Python timedelta cannot hold, ``str()`` shows it,
+    and equality and order take it into account.
+    """
+
+    nanoseconds: int
+
+    def __new__(cls, *args: Any, nanoseconds: int = 0, **kwargs: Any):
+        self = super().__new__(cls, *args, **kwargs)
+        self.nanoseconds = nanoseconds
+        return self
+
+    @classmethod
+    def of(cls, value: timedelta, nanoseconds: int) -> "NanoTimedelta":
+        """``value`` with ``nanoseconds`` more nanoseconds (0 to 999)."""
+        return cls(
+            value.days, value.seconds, value.microseconds, nanoseconds=nanoseconds
+        )
+
+    def total_nanoseconds(self) -> int:
+        whole = (self.days * 86_400 + self.seconds) * 1_000_000 + self.microseconds
+        return whole * 1000 + self.nanoseconds
+
+    def __str__(self) -> str:
+        return timedelta_str(self.total_nanoseconds())
+
+    def __repr__(self) -> str:
+        return f"{super().__repr__()[:-1]}, nanoseconds={self.nanoseconds})"
+
+    def __reduce_ex__(self, protocol: Any):
+        plain = timedelta(self.days, self.seconds, self.microseconds)
+        return (NanoTimedelta.of, (plain, self.nanoseconds))
+
+    def __eq__(self, other: object) -> bool:
+        return _nano_order(timedelta, "nanoseconds", operator.eq, self, other)
+
+    def __ne__(self, other: object) -> bool:
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
+
+    def __lt__(self, other: Any) -> bool:
+        return _nano_order(timedelta, "nanoseconds", operator.lt, self, other)
+
+    def __le__(self, other: Any) -> bool:
+        return _nano_order(timedelta, "nanoseconds", operator.le, self, other)
+
+    def __gt__(self, other: Any) -> bool:
+        return _nano_order(timedelta, "nanoseconds", operator.gt, self, other)
+
+    def __ge__(self, other: Any) -> bool:
+        return _nano_order(timedelta, "nanoseconds", operator.ge, self, other)
+
+    def __hash__(self) -> int:
+        plain = super().__hash__()
+        return hash((plain, self.nanoseconds)) if self.nanoseconds else plain
+
+
+def _below_micros(series: pl.Series) -> list[int]:
+    """The nanoseconds below the microsecond of each value (0 for a missing one)."""
+    return [0 if v is None else v % 1000 for v in series.cast(pl.Int64).to_list()]
+
+
+def _datetime_cells(series: pl.Series) -> list[datetime | None]:
+    """A datetime column as Python values that keep their nanoseconds.
+
+    ``Series.to_list()`` cuts every value off at the microsecond. The values
+    of a column that counts in nanoseconds come back as
+    :class:`NanoDatetime`; those of any other column as plain datetimes.
+    """
+    values = series.to_list()
+    if series.dtype.time_unit != "ns":  # type: ignore[union-attr]
+        return values
+    return [
+        None if v is None else NanoDatetime.of(v, below)
+        for v, below in zip(values, _below_micros(series))
+    ]
+
+
+def _duration_cells(series: pl.Series) -> list[timedelta | None]:
+    """A duration column as Python values that keep their nanoseconds."""
+    if series.dtype.time_unit != "ns":  # type: ignore[union-attr]
+        return series.to_list()
+    # built from the whole count: to_list() rounds a negative span towards zero
+    return [
+        (
+            None
+            if v is None
+            else NanoTimedelta(microseconds=v // 1000, nanoseconds=v % 1000)
+        )
+        for v in _duration_ns(series)
+    ]
+
+
+def _datetime_texts(
+    series: pl.Series, missing: str, per_value: bool = False
+) -> list[str]:
+    """Each datetime as the text pandas wrote for it; ``missing`` for a null.
+
+    A value in a time zone is written like ``str(Timestamp)``: fractions of
+    a second only where it has them, six digits or nine. So is every value
+    when ``per_value`` is set. Otherwise a column without a time zone is
+    written the way pandas writes it to CSV and HTML, every value alike: with
+    the digits its finest value needs (three, six or nine), and as dates
+    alone when every time is midnight.
+    """
+    values = _datetime_cells(series)
+    if per_value or series.dtype.time_zone is not None:  # type: ignore[union-attr]
+        return [missing if v is None else v.isoformat(sep=" ") for v in values]
+    present = [v for v in values if v is not None]
+    if any(getattr(v, "nanosecond", 0) for v in present):
+        digits = 9
+    elif any(v.microsecond % 1000 for v in present):
+        digits = 6
+    elif any(v.microsecond for v in present):
+        digits = 3
+    else:
+        digits = 0
+    dates_only = digits == 0 and all(
+        v.hour == v.minute == v.second == 0 for v in present
+    )
+    out = []
+    for v in values:
+        if v is None:
+            out.append(missing)
+        elif dates_only:
+            out.append(v.date().isoformat())
+        else:
+            text = datetime.isoformat(v, " ", "seconds")
+            if digits:
+                fraction = f"{v.microsecond:06d}{getattr(v, 'nanosecond', 0):03d}"
+                text += "." + fraction[:digits]
+            out.append(text)
+    return out
+
+
+def _duration_texts(
+    series: pl.Series, missing: str, per_value: bool = False
+) -> list[str]:
+    """Each duration as the text pandas wrote for it; ``missing`` for a null.
+
+    In CSV and HTML a column of whole days is written as ``2 days``; anything
+    else, and every value when ``per_value`` is set, as
+    ``2 days 00:00:00`` with fractions of a second where the value has them.
+    """
+    spans = _duration_ns(series)
+    present = [v for v in spans if v is not None]
+    if not per_value and present and all(v % 86_400_000_000_000 == 0 for v in present):
+        return [
+            missing if v is None else f"{v // 86_400_000_000_000} days" for v in spans
+        ]
+    return [missing if v is None else timedelta_str(v) for v in spans]
 
 
 def _datetime_ms(series: pl.Series) -> list[int | None]:
@@ -616,12 +903,15 @@ def _json_keys(series: pl.Series) -> list[str]:
     """Row labels as JSON object keys (without the quotes)."""
     dtype = series.dtype
     if isinstance(dtype, pl.Duration):
-        return [str(v // 1_000_000) for v in _duration_ns(series)]  # type: ignore[operator]
+        return [
+            "null" if v is None else str(v // 1_000_000) for v in _duration_ns(series)
+        ]
     if isinstance(dtype, pl.Datetime):
-        return [str(v) for v in _datetime_ms(series)]
+        return ["null" if v is None else str(v) for v in _datetime_ms(series)]
+    # a missing time is "null"; pandas wrote any other missing label as "nan"
     if dtype.is_float():
-        return [repr(float(v)) for v in series.to_list()]
-    return [str(v) for v in series.to_list()]
+        return ["nan" if v is None else repr(float(v)) for v in series.to_list()]
+    return ["nan" if v is None else str(v) for v in series.to_list()]
 
 
 def to_json(
@@ -670,7 +960,9 @@ def to_json(
 def _label_strings(series: pl.Series) -> list[str]:
     dtype = series.dtype
     if isinstance(dtype, pl.Duration):
-        return [timedelta_str(v) for v in _duration_ns(series)]  # type: ignore[arg-type]
+        return _duration_texts(series, "NaT", per_value=True)
+    if isinstance(dtype, pl.Datetime):
+        return _datetime_texts(series, "NaT", per_value=True)
     return [str(v) for v in series.to_list()]
 
 
@@ -682,6 +974,11 @@ def normalized_dict(
     This is the shape ``pandas.json_normalize(df.to_dict()).to_dict()`` gave,
     which the fit result uses when it is dumped as a plain dict. ``index``
     and ``keep_index_column`` mean the same as in :func:`to_json`.
+
+    Times come back as Python datetimes and timedeltas. Those of a column
+    that counts in nanoseconds are :class:`NanoDatetime` and
+    :class:`NanoTimedelta` values, which hold all nine digits, as the pandas
+    scalars did.
     """
     if index is None:
         labels = [str(i) for i in range(df.height)]
@@ -692,7 +989,12 @@ def normalized_dict(
         if c == index and not keep_index_column:
             continue
         column = df[c]
-        cells = column.to_list()
+        if isinstance(column.dtype, pl.Datetime):
+            cells: list = _datetime_cells(column)
+        elif isinstance(column.dtype, pl.Duration):
+            cells = _duration_cells(column)
+        else:
+            cells = column.to_list()
         if column.dtype.is_float() or column.dtype == pl.String:
             cells = [math.nan if v is None else v for v in cells]
         for label, value in zip(labels, cells):
@@ -715,6 +1017,19 @@ def _csv_cell(value: Any) -> str:
     return str(value)
 
 
+def _csv_column(series: pl.Series) -> list[str]:
+    if isinstance(series.dtype, pl.Datetime):
+        return _datetime_texts(series, "")
+    if isinstance(series.dtype, pl.Duration):
+        return _duration_texts(series, "")
+    if series.dtype == pl.Float32:
+        # as Python floats these would be written with the digits of a double
+        # (0.10000000149011612); NumPy writes the single-precision text (0.1)
+        texts = series.fill_null(math.nan).to_numpy().astype(str).tolist()
+        return ["" if t == "nan" else t for t in texts]
+    return [_csv_cell(v) for v in series.to_list()]
+
+
 def to_csv(
     df: pl.DataFrame, header: bool = True, columns: Sequence[str] | None = None
 ) -> str:
@@ -722,13 +1037,14 @@ def to_csv(
 
     Floats are written with their shortest exact text (``7.0``, ``1e-05``),
     booleans as ``True`` / ``False`` and missing values as empty cells.
+    Datetimes and durations keep their nanoseconds and their time zone.
     """
     names = list(columns) if columns is not None else df.columns
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
     if header:
         writer.writerow(names)
-    cells = [[_csv_cell(v) for v in df[c].to_list()] for c in names]
+    cells = [_csv_column(df[c]) for c in names]
     writer.writerows(zip(*cells))
     return out.getvalue()
 
@@ -753,10 +1069,10 @@ def _display_floats(values: list[float | None], digits: int = 6) -> list[str]:
     """Format a float column the way pandas displays it (6 digits)."""
 
     def fixed(v: float | None) -> str:
-        return "NaN" if v is None or v != v else f"{v: .{digits}f}"
+        return "NaN" if v is None or v != v else f"{v:.{digits}f}"
 
     def scientific(v: float | None) -> str:
-        return "NaN" if v is None or v != v else f"{v: .{digits}e}"
+        return "NaN" if v is None or v != v else f"{v:.{digits}e}"
 
     texts = _trim_zeros([fixed(v) for v in values])
     numbers = [abs(v) for v in values if v is not None and v == v]
@@ -812,13 +1128,13 @@ def _display_cells(series: pl.Series) -> list[str]:
     if dtype.is_float():
         return _display_floats(series.to_list())
     if isinstance(dtype, pl.Duration):
-        return ["NaT" if v is None else timedelta_str(v) for v in _duration_ns(series)]
+        return _duration_texts(series, "NaT")
+    if isinstance(dtype, pl.Datetime):
+        return _datetime_texts(series, "NaT")
     out = []
     for v in series.to_list():
         if v is None:
-            if isinstance(dtype, pl.Datetime):
-                text = "NaT"
-            elif dtype in (pl.String, pl.Boolean):
+            if dtype in (pl.String, pl.Boolean):
                 text = "NaN"  # how pandas shows a missing cell read from a CSV
             else:
                 text = "None"
@@ -866,8 +1182,17 @@ def _markdown_cell(value: Any, dtype: Any) -> Any:
         return timedelta_str(
             (value.days * 86_400 + value.seconds) * 1_000_000_000
             + value.microseconds * 1000
+            + getattr(value, "nanoseconds", 0)
         )
     return value
+
+
+def _markdown_column(series: pl.Series) -> list:
+    if isinstance(series.dtype, pl.Datetime):
+        return _datetime_texts(series, "NaT", per_value=True)
+    if isinstance(series.dtype, pl.Duration):
+        return _duration_texts(series, "NaT", per_value=True)
+    return [_markdown_cell(v, series.dtype) for v in series.to_list()]
 
 
 def to_markdown(df: pl.DataFrame, index: str | None = None) -> str:
@@ -880,7 +1205,7 @@ def to_markdown(df: pl.DataFrame, index: str | None = None) -> str:
 
     columns = [c for c in df.columns if c != index]
     headers = list(columns)
-    data = [[_markdown_cell(v, df[c].dtype) for v in df[c].to_list()] for c in columns]
+    data = [_markdown_column(df[c]) for c in columns]
     dtypes = [df[c].dtype for c in columns]
     if all(d.is_numeric() for d in dtypes) and any(d.is_float() for d in dtypes):
         # pandas hands tabulate one float array when every column is numeric
