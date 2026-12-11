@@ -1,5 +1,5 @@
 import numpy as np
-import pandas as pd
+import polars as pl
 
 from . import test_base
 
@@ -14,8 +14,10 @@ class TestCMASleepWakeModel:
 
         model = CMASleepWakeModel()
         Gt = model.calc_Gt()
-        assert isinstance(Gt, pd.DataFrame)
-        assert Gt.shape[1] == (len(model.tM) + 1)
+        assert isinstance(Gt, pl.DataFrame)
+        # the time values are in column 't' (they were the pandas index)
+        assert Gt.columns[0] == "t"
+        assert Gt.drop("t").shape[1] == (len(model.tM) + 1)
 
     # Test that the CMASleepWakeModel class correctly handles updating the model with invalid parameter values.
 

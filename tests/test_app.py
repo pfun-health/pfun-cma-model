@@ -7,7 +7,7 @@ test_base.setup_test_environment()
 import json
 from unittest.mock import MagicMock, patch
 
-import pandas as pd
+import polars as pl
 import pytest
 from fastapi import Request, status
 from fastapi.responses import Response
@@ -27,7 +27,7 @@ def fake_request():
 
 @pytest.fixture
 def sample_df():
-    return pd.DataFrame(
+    return pl.DataFrame(
         [
             {"a": 1, "b": 2},
             {"a": 3, "b": 4},

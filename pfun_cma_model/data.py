@@ -1,7 +1,8 @@
 from pathlib import Path
-import pandas as pd
+import polars as pl
 
 from pfun_cma_model.engine.data_utils import format_data
+from pfun_cma_model.misc.frames import to_json
 from pfun_cma_model.misc.pathdefs import PFunDataPaths
 
 __all__ = [
@@ -11,14 +12,14 @@ __all__ = [
 ]
 
 
-def read_sample_data(convert2json: bool) -> pd.DataFrame | str:
+def read_sample_data(convert2json: bool) -> pl.DataFrame | str:
     """Read the sample dataset from the PFunDataPaths.
 
     Args:
         convert2json (bool): If True, convert the DataFrame to JSON string format.
 
     Returns:
-        pd.DataFrame or str: The sample dataset as a DataFrame or JSON string.
+        pl.DataFrame or str: The sample dataset as a polars DataFrame or JSON string.
 
     Example:
         >>> df = read_sample_data()
@@ -29,4 +30,4 @@ def read_sample_data(convert2json: bool) -> pd.DataFrame | str:
     df = PFunDataPaths().read_sample_data()
     if convert2json is False:
         return df
-    return df.to_json(orient="records")
+    return to_json(df, orient="records")

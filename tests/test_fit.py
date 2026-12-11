@@ -1,5 +1,5 @@
 import pytest
-import pandas as pd
+import polars as pl
 from pfun_cma_model.engine.fit import estimate_mealtimes
 
 
@@ -8,18 +8,17 @@ def test_estimate_mealtimes_invalid_input():
         estimate_mealtimes(None)
 
     with pytest.raises(ValueError, match="Input data cannot be None or empty."):
-        estimate_mealtimes(pd.DataFrame())
+        estimate_mealtimes(pl.DataFrame())
 
 
 def test_estimate_mealtimes_valid_input():
     # Simple test to ensure it doesn't crash with valid data
     # Create dummy data
-    t = pd.timedelta_range(start="0h", end="24h", freq="15min")
-    # Convert timedeltas to decimal hours for 't' column as required by estimate_mealtimes logic if index isn't TimedeltaIndex initially
-    # but estimate_mealtimes checks df[["t", ycol]]
+    t = [0.25 * i for i in range(97)]  # 0h to 24h, every 15 minutes
+    # 't' holds decimal hours, as estimate_mealtimes expects when the data has no 'dt' duration column
 
     # Let's create a DataFrame that mimics what estimate_mealtimes expects
-    data = pd.DataFrame({"t": t.total_seconds() / 3600.0, "G": [100.0] * len(t)})
+    data = pl.DataFrame({"t": t, "G": [100.0] * len(t)})
 
     # Just checking it doesn't raise the None/Empty error
     # It might fail later in logic if data is too simple, but we only care about the first check here mostly.

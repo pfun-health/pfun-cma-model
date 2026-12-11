@@ -7,7 +7,7 @@ import shlex
 from collections.abc import AsyncIterable, Iterable
 import asyncio
 import json
-import pandas as pd
+import polars as pl
 from fastapi import (
     APIRouter,
     Response,
@@ -87,7 +87,7 @@ async def attempt_scene_gen(options: SceneGenOptions) -> str:
         # keep the internal-only flag out of the persisted payload
         # (duckdb INSERT is positional, so a new column would break persistence)
         response_data.pop("used_fallback_health_info")
-        df_result = pd.DataFrame([response_data], index=[0])
+        df_result = pl.DataFrame([response_data], strict=False)
         table_id = "cma_recs"
         db_path = (
             "results/duckdb-local.db"

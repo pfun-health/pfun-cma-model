@@ -81,7 +81,7 @@ uv run pytest --cov=pfun_cma_model
 
 ```python
 import pytest
-import pandas as pd
+import polars as pl
 
 def test_estimate_mealtimes_invalid_input():
     with pytest.raises(ValueError, match="Input data cannot be None or empty."):
@@ -97,7 +97,7 @@ def test_estimate_mealtimes_invalid_input():
 import os
 from typing import Optional
 
-import pandas as pd
+import polars as pl
 from fastapi import APIRouter
 
 from pfun_cma_model.engine.fit import estimate_mealtimes
@@ -108,7 +108,7 @@ from pfun_cma_model.engine.fit import estimate_mealtimes
 Always use type hints:
 
 ```python
-def process_data(data: pd.DataFrame, threshold: float = 0.5) -> dict[str, float]:
+def process_data(data: pl.DataFrame, threshold: float = 0.5) -> dict[str, float]:
     ...
 ```
 
@@ -117,7 +117,7 @@ def process_data(data: pd.DataFrame, threshold: float = 0.5) -> dict[str, float]
 Use Google-style docstrings:
 
 ```python
-def fit_model(data: pd.DataFrame, params: dict) -> FitResult:
+def fit_model(data: pl.DataFrame, params: dict) -> FitResult:
     """Fit the CMA model to the provided data.
 
     Args:

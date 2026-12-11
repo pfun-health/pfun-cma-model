@@ -4,13 +4,14 @@ import os
 from dataclasses import dataclass
 import json
 import numpy as np
-import pandas as pd
+import polars as pl
 import gzip
 from pathlib import Path
 from sklearn.model_selection import ParameterGrid
 from pfun_cma_model.misc.pathdefs import PFunDataPaths
 from pfun_cma_model.engine.cma import CMASleepWakeModel
 from pfun_cma_model.engine.cma_model_params import CMAModelParams
+from pfun_cma_model.misc.frames import to_json, to_markdown
 
 
 @dataclass
@@ -22,7 +23,7 @@ class PFunCMAParamsGridResult:
 
     param_keys: list[str]
     param_values: list[float | int]
-    soln: pd.DataFrame
+    soln: pl.DataFrame
 
     def __post_init__(self):
         self.param_dict = dict(zip(self.param_keys, self.param_values))
@@ -30,24 +31,38 @@ class PFunCMAParamsGridResult:
         self.params = CMAModelParams(**self.param_dict)
         self.params_md = self.params.generate_markdown_table("md")
 
+    @property
+    def _soln_index(self) -> str | None:
+        #: the solution's rows are labelled by elapsed time (the `dt` column)
+        return "dt" if "dt" in self.soln.columns else None
+
     def get_markdown_document(self):
         params_md = self.params_md
-        soln_md = self.soln.to_markdown()
+        soln_md = to_markdown(self.soln, index=self._soln_index)
         return f"## Parameters\n\n{params_md}\n\n## Solution\n\n{soln_md}"
 
     def get_soln_as_json(self) -> str:
-        return self.soln.to_json()
+        return to_json(self.soln, index=self._soln_index)
 
     def get_soln_as_gzjson(self) -> bytes:
         s = self.get_soln_as_json()
         return gzip.compress(s)
 
 
-def compute_psample(params, N) -> pd.DataFrame:
+def compute_psample(params, N) -> pl.DataFrame:
     """Compute the (CMA, Glucose) solution from a given parameter set."""
     cma = CMASleepWakeModel(config=params, N=N)
     out = cma.run()
     return out
+
+
+def _compute_psample_columns(params, N) -> dict[str, np.ndarray]:
+    """Compute a solution as plain NumPy arrays (runs in the worker processes).
+
+    The polars DataFrame is built from these in the parent process, so the
+    forked workers never use polars themselves.
+    """
+    return CMASleepWakeModel(config=params, N=N)._run_columns()
 
 
 def get_cma_grid_db_path() -> Path:
@@ -69,10 +84,11 @@ def get_db_client():
 def collate_results(results: list[PFunCMAParamsGridResult], collection_id: str = "cma_results"):
     """Store results in database."""
     # create a collection with given ID as the name
-    df_collection = pd.DataFrame.from_dict(
+    df_collection = pl.DataFrame(
         dict(
             ids=[result.params_json for result in results], documents=[result.get_soln_as_json() for result in results]
-        )
+        ),
+        schema={"ids": pl.String, "documents": pl.String},
     )
     return df_collection
 
@@ -140,13 +156,17 @@ class PFunCMAParamsGrid:
 
         # distribute tasks in parallel
         with concurrent.futures.ProcessPoolExecutor(max_workers=self.Njobs) as pool:  # type: ignore
-            future_to_params = {pool.submit(compute_psample, params, N=self.N): params for params in self.pgrid}
+            future_to_params = {
+                pool.submit(_compute_psample_columns, params, N=self.N): params for params in self.pgrid
+            }
             for future in concurrent.futures.as_completed(future_to_params):
                 params = future_to_params[future]
                 try:
                     self.solns.append(
                         PFunCMAParamsGridResult(
-                            list(params.keys()), list(params.values()), future.result()  # type: ignore
+                            list(params.keys()),
+                            list(params.values()),
+                            CMASleepWakeModel._solution_frame(future.result()),  # type: ignore
                         )
                     )
                 except Exception as exc:

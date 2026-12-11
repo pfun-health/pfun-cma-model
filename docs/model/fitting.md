@@ -24,18 +24,18 @@ flowchart LR
 ### Basic fitting
 
 ```python
-import pandas as pd
+import polars as pl
 from pfun_cma_model import fit_model
 
 # Load CGM data (columns: 't' for time in hours, 'G' for glucose)
-data = pd.read_csv("cgm_data.csv")
+data = pl.read_csv("cgm_data.csv")
 
 # Fit with defaults
 result = fit_model(data)
 
 # Access results
 print(result.popt_named)    # Named optimized parameters
-print(result.soln.head())   # Model solution DataFrame
+print(result.soln.head())   # Model solution (a polars DataFrame)
 print(result.cond)          # Condition number of covariance matrix
 ```
 
@@ -77,8 +77,8 @@ The `CMAFitResult` is a Pydantic model containing:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `soln` | `pd.DataFrame` | Full model solution (all signals) |
-| `formatted_data` | `pd.DataFrame` | Input data after formatting |
+| `soln` | `pl.DataFrame` | Full model solution (all signals); elapsed time is in the `dt` column |
+| `formatted_data` | `pl.DataFrame` | Input data after formatting, ordered by time of day (`t`) |
 | `cma` | `CMASleepWakeModel` | Fitted model instance |
 | `popt` | `np.ndarray` | Optimized parameter vector |
 | `pcov` | `np.ndarray` | Estimated covariance matrix |
