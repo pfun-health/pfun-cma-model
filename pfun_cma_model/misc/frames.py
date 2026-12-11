@@ -126,6 +126,8 @@ def _time_unit(value: Any) -> str:
             if np.datetime_data(value.dtype)[0] in ("ns", "ps", "fs", "as")
             else "us"
         )
+    if isinstance(value, (NanoDatetime, NanoTimedelta)):
+        return "ns"  # the cells of a column that counts in nanoseconds
     unit = getattr(
         value, "unit", "us"
     )  # pandas scalars say theirs; Python ones hold microseconds
@@ -385,6 +387,113 @@ class _RecordLines:
         return line
 
 
+_FIELD_END = re.compile(r"[,\r\n]")
+_LINE_START, _CELL_START, _IN_CELL, _IN_QUOTES, _QUOTE_SEEN, _LINE_END = range(6)
+
+
+def _long_record(lines: _RecordLines) -> list[str]:
+    """Read the record that `lines` is in the middle of, however long its cells are.
+
+    ``csv.reader`` refuses a cell of more than 131,072 characters, and its
+    limit can only be raised for the whole process. This reads one record by
+    the same rules (commas, double quotes, ``""`` for a quote, line breaks
+    inside quotes) from the lines already taken for it and as many more as
+    it needs.
+    """
+    taken = iter(list(lines.current))
+    fields: list[str] = []
+    cell: list[str] = []
+    state = _LINE_START
+
+    def close_cell() -> None:
+        fields.append("".join(cell))
+        cell.clear()
+
+    while True:
+        line = next(taken, None)
+        if line is None:
+            line = next(lines, None)
+        if line is None:  # the file ends inside quotes
+            close_cell()
+            break
+        at, end = 0, len(line)
+        while at < end:
+            char = line[at]
+            if state == _LINE_START:
+                state = _LINE_END if char in "\r\n" else _CELL_START
+            if state == _CELL_START:
+                if char == '"':
+                    state = _IN_QUOTES
+                elif char == ",":
+                    fields.append("")
+                elif char in "\r\n":
+                    fields.append("")
+                    state = _LINE_END
+                else:
+                    state = _IN_CELL
+                    continue
+                at += 1
+            elif state == _IN_CELL:
+                found = _FIELD_END.search(line, at)
+                stop = end if found is None else found.start()
+                cell.append(line[at:stop])
+                at = stop + 1
+                if found is not None:
+                    close_cell()
+                    state = _CELL_START if line[stop] == "," else _LINE_END
+            elif state == _IN_QUOTES:
+                stop = line.find('"', at)
+                if stop < 0:
+                    cell.append(line[at:])
+                    at = end
+                else:
+                    cell.append(line[at:stop])
+                    at = stop + 1
+                    state = _QUOTE_SEEN
+            elif state == _QUOTE_SEEN:
+                if char == '"':
+                    cell.append('"')
+                    state = _IN_QUOTES
+                elif char == ",":
+                    close_cell()
+                    state = _CELL_START
+                elif char in "\r\n":
+                    close_cell()
+                    state = _LINE_END
+                else:
+                    cell.append(char)
+                    state = _IN_CELL
+                at += 1
+            elif char in "\r\n":  # _LINE_END
+                at += 1
+            else:
+                raise csv.Error(
+                    "new-line character seen in unquoted field - "
+                    "do you need to open the file in universal-newline mode?"
+                )
+        if state == _IN_QUOTES:
+            continue  # the cell goes on in the next line
+        if state != _LINE_START and state != _LINE_END:
+            close_cell()
+        break
+    return fields
+
+
+def _csv_records(lines: _RecordLines) -> Iterator[list[str]]:
+    """The records of a CSV file, as ``csv.reader`` gives them, with cells of any length."""
+    reader = csv.reader(lines)
+    while True:
+        try:
+            record = next(reader)
+        except StopIteration:
+            return
+        except csv.Error as exc:
+            if "field larger than field limit" not in str(exc):
+                raise
+            record = _long_record(lines)
+        yield record
+
+
 _TAR_SUFFIXES = (".tar", ".tar.gz", ".tar.bz2", ".tar.xz")
 
 
@@ -473,21 +582,63 @@ def read_csv(path: str | PathLike) -> pl.DataFrame:
     writer = csv.writer(text, lineterminator="\n")
     with _open_csv_text(path) as f:
         lines = _RecordLines(f)
+        names: list[str] = []
         first = True
-        for record in csv.reader(lines):
+        for record in _csv_records(lines):
             # pandas skips a line of spaces and tabs only; other whitespace is a value
             is_blank = not "".join(lines.current).strip(" \t\r\n")
             lines.current.clear()
             if is_blank:
                 continue
             if first:
-                record = _pandas_style_names(record)
+                record = names = _pandas_style_names(record)
                 first = False
             writer.writerow(record)
     text.flush()
     text.detach()
-    kept.seek(0)
-    df = pl.read_csv(kept, null_values=CSV_NULL_VALUES, infer_schema_length=None)
+    as_text: dict[str, Any] = {}
+    while True:
+        kept.seek(0)
+        try:
+            df = pl.read_csv(
+                kept,
+                null_values=CSV_NULL_VALUES,
+                infer_schema_length=None,
+                schema_overrides=as_text or None,
+            )
+            break
+        except pl.exceptions.ComputeError as exc:
+            #: a cell that does not fit the type guessed for its column (a
+            #: whole number too long for it, or digits that are not ASCII):
+            #: pandas kept such a column as it was written
+            found = re.search(r"\(column number (\d+)\)", str(exc))
+            position = int(found[1]) - 1 if found else -1
+            if not 0 <= position < len(names) or names[position] in as_text:
+                raise
+            as_text[names[position]] = pl.String
+    #: whole numbers beyond the signed 64-bit range that fit the unsigned one
+    #: are unsigned in pandas, on every polars version
+    wide = getattr(pl, "Int128", None)
+    unsigned = []
+    for name, dtype in df.schema.items():
+        column = df[name]
+        if name in as_text and column.null_count() < len(column):
+            cells = column.drop_nulls()
+            if not cells.str.contains(r"^[0-9]{1,20}$").all():
+                continue
+            if max(int(v) for v in cells.to_list()) >= 2**64:
+                continue
+        elif dtype != wide or column.min() < 0 or column.max() >= 2**64:  # type: ignore[operator]
+            continue
+        unsigned.append(
+            pl.Series(
+                name,
+                [None if v is None else int(v) for v in column.to_list()],
+                dtype=pl.UInt64,
+            )
+        )
+    if unsigned:
+        df = df.with_columns(unsigned)
     #: whole numbers with gaps are floats in pandas, and are written as 1.0, not 1
     gaps = [
         name
@@ -1177,7 +1328,11 @@ def to_html(df: pl.DataFrame) -> str:
 
 def _markdown_cell(value: Any, dtype: Any) -> Any:
     if value is None:
-        return math.nan if dtype.is_numeric() else None
+        #: a gap in a number, True/False or text column is NaN for pandas,
+        #: which tabulate writes as "nan"; in any other column it is left blank
+        if dtype.is_numeric() or dtype in (pl.Boolean, pl.String):
+            return math.nan
+        return None
     if isinstance(value, timedelta):
         return timedelta_str(
             (value.days * 86_400 + value.seconds) * 1_000_000_000
@@ -1195,6 +1350,22 @@ def _markdown_column(series: pl.Series) -> list:
     return [_markdown_cell(v, series.dtype) for v in series.to_list()]
 
 
+def _markdown_kind(series: pl.Series) -> str:
+    """How pandas held a column when it handed the table to tabulate."""
+    dtype = series.dtype
+    if dtype.is_float() or dtype.is_unsigned_integer():
+        return "float"
+    if dtype == pl.String:
+        return "float" if series.null_count() == len(series) > 0 else "other"
+    if dtype == getattr(pl, "Int128", None):
+        #: beyond the signed 64-bit range pandas had unsigned numbers, and
+        #: beyond those plain Python ones
+        low, high = series.min(), series.max()
+        fits = low is not None and low >= 0 and high < 2**64  # type: ignore[operator]
+        return "float" if fits else "other"
+    return "int" if dtype.is_integer() else "other"
+
+
 def to_markdown(df: pl.DataFrame, index: str | None = None) -> str:
     """Write a table as a Markdown pipe table, as ``DataFrame.to_markdown()`` does.
 
@@ -1207,10 +1378,20 @@ def to_markdown(df: pl.DataFrame, index: str | None = None) -> str:
     headers = list(columns)
     data = [_markdown_column(df[c]) for c in columns]
     dtypes = [df[c].dtype for c in columns]
-    if all(d.is_numeric() for d in dtypes) and any(d.is_float() for d in dtypes):
+    #: what each column was for pandas: "float" (or as good as: unsigned
+    #: whole numbers, which tabulate writes as floats, and an empty CSV
+    #: column, which pandas read as NaN), "int", or anything else
+    kinds = [_markdown_kind(df[c]) for c in columns]
+    if all(k in ("float", "int") for k in kinds) and "float" in kinds:
         # pandas hands tabulate one float array when every column is numeric
         data = [[float(v) for v in column] for column in data]
-    elif dtypes and all(d == pl.Boolean for d in dtypes):
+    elif (
+        dtypes
+        and all(d == pl.Boolean for d in dtypes)
+        and not any(df[c].null_count() for c in columns)
+    ):
+        # ...and one True/False array, shown as 1 and 0, when every column is
+        # True/False with nothing missing
         data = [[int(v) for v in column] for column in data]
     if index is not None:
         headers = [""] + headers

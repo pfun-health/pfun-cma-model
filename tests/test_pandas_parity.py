@@ -14,12 +14,15 @@ import numpy as np
 import polars as pl
 import pytest
 
+from pfun_cma_model.engine import data_utils
 from pfun_cma_model.engine.data_utils import (
     downsample_data,
     format_data,
     interp_missing_data,
+    to_decimal_days,
     to_decimal_hours,
     to_decimal_secs,
+    to_tod_hours,
 )
 from pfun_cma_model.engine.fit import estimate_mealtimes
 from pfun_cma_model.misc.frames import (
@@ -989,3 +992,352 @@ def test_to_html_keeps_plain_notation_for_a_twelve_character_number():
     html = to_html(frame)
     for cell in ("100.000", "123456.789", "16777217.000", "0.100"):
         assert f"<td>{cell}</td>" in html
+
+
+# -- missing times in the standalone converters -------------------------------
+
+GAPPY = [
+    datetime(2024, 1, 1, 1, 0),
+    None,
+    datetime(2024, 1, 1, 3, 30, 15),
+    datetime(2024, 1, 1, 6, 0),
+]
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        lambda times: times,
+        lambda times: pl.Series(times),
+        lambda times: np.array(times, dtype="datetime64[us]"),
+        lambda times: [None if t is None else t.isoformat() for t in times],
+    ],
+    ids=["list", "column", "array", "text"],
+)
+def test_converters_take_a_missing_time_as_pandas_did(shape):
+    times = shape(GAPPY)
+    assert to_decimal_hours(times).tolist() == [
+        17730265.0,
+        0.0,
+        17730267.504166666,
+        17730270.0,
+    ]
+    days = to_decimal_days(times).tolist()
+    assert days[0] == 738761.0416666666 and days[2:] == [738761.125, 738761.25]
+    assert np.isnan(days[1])
+    # a step into or out of the gap adds nothing, and gives the starting value
+    assert to_decimal_secs(times).tolist() == [
+        63828954000.0,
+        63828954000.0,
+        63828954000.0,
+        63828962985.0,
+    ]
+
+
+def test_to_decimal_secs_with_the_first_and_last_time_missing():
+    times = pl.Series(
+        [None, datetime(2024, 1, 1, 3, 30, 15), datetime(2024, 1, 1, 6), None]
+    )
+    assert to_decimal_secs(times).tolist() == [0.0, 0.0, 8985.0, 0.0]
+    assert to_decimal_hours(times).tolist() == [
+        0.0,
+        17730267.504166666,
+        17730270.0,
+        0.0,
+    ]
+
+
+def test_to_tod_hours_gives_nan_for_a_gap_in_a_column_and_rejects_none_in_a_list():
+    hours = to_tod_hours(pl.Series(GAPPY)).tolist()
+    assert hours[0] == 1.0 and hours[2:] == [3.504166666666667, 6.0]
+    assert np.isnan(hours[1])
+    with pytest.raises(
+        AttributeError, match="'NoneType' object has no attribute 'hour'"
+    ):
+        to_tod_hours(GAPPY)
+
+
+def test_converters_read_times_that_are_not_iso_text():
+    assert to_decimal_hours(
+        ["01/31/2024 01:00:00 PM", "02/01/2024 02:30:00 PM"]
+    ).tolist() == [17730997.0, 17731022.5]
+    assert to_decimal_secs(["31 Jan 2024 13:00", "1 Feb 2024 14:30"]).tolist() == [
+        63831589200.0,
+        63831681000.0,
+    ]
+    # the first time shows that the day comes before the month
+    assert to_decimal_hours(
+        ["13/01/2024 01:00:00", "14/01/2024 01:00:00"]
+    ).tolist() == [
+        17730553.0,
+        17730577.0,
+    ]
+
+
+# -- display times in no fixed layout -----------------------------------------
+
+NAIVE_UTC = [f"2024-01-01T0{h}:00:00" for h in range(6)]
+READINGS = [100.0, 110.0, 120.0, 130.0, 140.0, 150.0]
+
+
+def _formatted(tz_offset=None, **columns):
+    columns.setdefault("value", READINGS)
+    out = format_data(columns, N=4, tz_offset=tz_offset)
+    return out["t"].to_list(), out["value"].to_list()
+
+
+@pytest.mark.parametrize(
+    "local",
+    [
+        [f"01/01/2024 0{h + 2}:00:00" for h in range(6)],
+        [f"01/01/2024 0{h + 2}:00:00 AM" for h in range(6)],
+        [f"Jan 1 2024 {h + 2}:00" for h in range(6)],
+        [f"2024/01/01 0{h + 2}:00:00" for h in range(6)],
+        [f"Mon, 01 Jan 2024 0{h + 2}:00:00 GMT" for h in range(6)],
+        [1704074400000000000 + h * 3600 * 10**9 for h in range(6)],
+    ],
+    ids=["us", "am-pm", "month-name", "slashes", "http-date", "epoch-nanoseconds"],
+)
+def test_format_data_reads_display_times_in_the_layouts_pandas_read(local):
+    # local time is two hours ahead of UTC: the gap between the first two times
+    expected = ([2.5, 4.0, 5.5, 7.0], [105.0, 120.0, 135.0, 150.0])
+    assert _formatted(ts_utc=NAIVE_UTC, ts_local=local) == expected
+    assert _formatted(ts_utc=HOURLY, ts_local=local, tz_offset=2) == expected
+
+
+def test_format_data_takes_the_offset_written_in_a_display_time():
+    local = [f"Mon, 01 Jan 2024 0{h + 2}:00:00 +0200" for h in range(6)]
+    assert _formatted(ts_utc=NAIVE_UTC, ts_local=local) == (
+        [0.5, 2.5, 4.0, 5.0],
+        [105.0, 125.0, 140.0, 150.0],
+    )
+
+
+def test_format_data_rejects_a_display_time_that_is_no_time_even_with_an_offset_given():
+    local = [f"01/01/2024 0{h + 2}:00:00" for h in range(5)] + ["not a time"]
+    with pytest.raises(ValueError):
+        _formatted(ts_utc=NAIVE_UTC, ts_local=local)
+    with pytest.raises(ValueError):
+        _formatted(ts_utc=HOURLY, ts_local=local, tz_offset=2)
+    with pytest.raises(TypeError, match="is not convertible to datetime"):
+        _formatted(ts_utc=HOURLY, ts_local=[{"a": 1}] * 6, tz_offset=2)
+
+
+def test_format_data_with_no_display_times_at_all():
+    with pytest.raises(ValueError, match="NaTType does not support utcoffset"):
+        _formatted(ts_utc=HOURLY, ts_local=[None] * 6)
+    assert _formatted(ts_utc=HOURLY, ts_local=[None] * 6, tz_offset=1) == (
+        [1.0, 2.5, 4.0, 5.5],
+        [100.0, 115.0, 130.0, 145.0],
+    )
+
+
+@pytest.mark.parametrize(
+    "text, nanoseconds",
+    [
+        ("2024/01/01 01:00:00", 1704070800000000000),
+        ("2024.1.5", 1704412800000000000),
+        ("20240101T010203", 1704070923000000000),
+        ("2024-01-01T01:02:03.123456789+05:30", 1704051123123456789),
+        ("2024-01-01 1:2:3", 1704070923000000000),
+        ("2024-01", 1704067200000000000),
+        ("2024", 1704067200000000000),
+        (" 2024-01-01T01:00:00Z ", 1704070800000000000),
+        ("2024-01-01T01:00 +0130", 1704065400000000000),
+    ],
+)
+def test_iso_text_is_read_in_every_layout_pandas_read(text, nanoseconds):
+    assert data_utils._epoch_ns([text]).tolist() == [nanoseconds]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2024-W01-1",
+        "2024-001",
+        "202401",
+        "2024-01-01T1",
+        "2024-01-01t01:00",
+        "2024-02-30",
+        "2024-01-01T24:00",
+        "2024-01-01T01:00:00,5",
+        "2024-01-01T01:00:00+01:00:00",
+        "2024-01-01Z",
+        " ",
+        "2024-01-01T01:00:00+01 ",
+    ],
+)
+def test_text_that_pandas_did_not_take_for_iso_is_rejected(text):
+    with pytest.raises(ValueError, match="is not ISO8601 format"):
+        data_utils._epoch_ns([text])
+    with pytest.raises(ValueError):
+        _formatted(ts_utc=[text] * 6, ts_local=HOURLY)
+
+
+def test_format_data_reads_slashes_in_the_utc_times_and_takes_blank_text_as_missing():
+    slashes = [f"2024/01/01 0{h}:00:00" for h in range(6)]
+    assert _formatted(ts_utc=slashes, ts_local=HOURLY) == (
+        [0.5, 2.5, 4.0, 5.0],
+        [105.0, 125.0, 140.0, 150.0],
+    )
+    for gappy in (["nan"] + HOURLY[1:], HOURLY[:5] + [""]):
+        with pytest.raises(
+            AttributeError, match="'NaTType' object has no attribute 'components'"
+        ):
+            _formatted(ts_utc=gappy, ts_local=HOURLY)
+
+
+def test_format_data_time_zone_errors_when_times_are_missing_or_not_datetimes():
+    naive = "Cannot convert tz-naive timestamps, use tz_localize to localize"
+    with pytest.raises(TypeError, match=naive):
+        _formatted(time=[""] * 6)
+    with pytest.raises(TypeError, match=naive):
+        _formatted(time=[""] + NAIVE_UTC[1:])
+    with pytest.raises(TypeError, match=naive):
+        format_data({"time": [], "value": []}, N=4)
+    accessor = "Can only use .dt accessor with datetimelike values"
+    for local in (NAIVE_UTC, [1, 2, 3, 4, 5, 6], [None] * 6):
+        with pytest.raises(AttributeError, match=accessor):
+            _formatted(ts_local=local)
+
+
+# -- nanoseconds on the way back into a table ----------------------------------
+
+
+def test_as_frame_keeps_the_nanoseconds_of_values_from_normalized_dict():
+    counts = [1704067200123456789, 1704067201000000001, None, 1704067203000000000]
+    frame = pl.DataFrame(
+        {
+            "t": pl.Series(counts, dtype=pl.Datetime("ns")),
+            "utc": pl.Series(counts, dtype=pl.Datetime("ns", "UTC")),
+            "d": pl.Series([1, 1_000_000_001, None, -1], dtype=pl.Duration("ns")),
+        }
+    )
+    cells = normalized_dict(frame)
+    columns = {c: [cells[f"{c}.{i}"][0] for i in range(4)] for c in frame.columns}
+    back = as_frame(columns)
+    assert back.schema == frame.schema
+    for name in frame.columns:
+        assert (
+            back[name].cast(pl.Int64).to_list() == frame[name].cast(pl.Int64).to_list()
+        )
+    # one value is enough to decide, also when its nanoseconds are zero
+    whole = as_frame(
+        {
+            "t": [NanoDatetime(2024, 1, 1)],
+            "d": [NanoTimedelta(seconds=1, nanoseconds=7)],
+        }
+    )
+    assert whole.schema == {"t": pl.Datetime("ns"), "d": pl.Duration("ns")}
+    assert whole["d"].cast(pl.Int64).to_list() == [1_000_000_007]
+
+
+# -- CSV cells of any length -----------------------------------------------------
+
+
+@pytest.mark.parametrize("size", [131_072, 131_073, 200_000])
+def test_read_csv_reads_a_cell_longer_than_the_csv_modules_limit(tmp_path, size):
+    path = tmp_path / "long.csv"
+    path.write_text("a,b\n" + "x" * size + ",1\ny,2\n")
+    frame = read_csv(path)
+    assert len(frame["a"][0]) == size and frame["a"][1] == "y"
+    assert frame["b"].to_list() == [1, 2]
+
+
+def test_read_csv_reads_a_long_quoted_cell_over_many_lines_and_a_long_header(tmp_path):
+    import csv
+
+    limit = csv.field_size_limit()
+    path = tmp_path / "quoted.csv"
+    path.write_text('a,b\n"' + "line\n" * 400_000 + 'end",1\n"q""q",2\n')
+    frame = read_csv(path)
+    assert len(frame["a"][0]) == 2_000_003 and frame["a"][0].endswith("line\nend")
+    assert frame["a"][1] == 'q"q' and frame["b"].to_list() == [1, 2]
+    path.write_text("h" * 150_000 + ",b\n1,2\n")
+    frame = read_csv(path)
+    assert len(frame.columns[0]) == 150_000 and frame.row(0) == (1, 2)
+    # the limit of the csv module is the caller's, and is left as it was
+    assert csv.field_size_limit() == limit
+
+
+def test_long_records_are_split_exactly_as_the_csv_module_splits_them():
+    import csv
+
+    from pfun_cma_model.misc.frames import _csv_records, _RecordLines
+
+    text = (
+        'a,"b\n' 'c""d",e\r\n' "\n" ",x,\r" '"p"q,"r" s,"t""",\n' '"open\n' "to the end"
+    )
+    lines = io.StringIO(text, newline="").readlines()
+    expected = list(csv.reader(lines))
+    limit = csv.field_size_limit(0)  # every cell is too long for csv.reader now
+    try:
+        records = _RecordLines(iter(lines))
+        found = []
+        for record in _csv_records(records):
+            found.append(record)
+            records.current.clear()
+    finally:
+        csv.field_size_limit(limit)
+    assert found == expected
+    assert found[0] == ["a", 'b\nc"d', "e"] and found[-1] == ["open\nto the end"]
+
+
+# -- Markdown with gaps ---------------------------------------------------------
+
+
+def test_to_markdown_with_gaps_in_true_false_and_text_columns(tmp_path):
+    path = tmp_path / "gaps.csv"
+    path.write_text("flag,note,empty,n\nTrue,a,,1\n,,,2\nFalse,c,,3\n")
+    assert to_markdown(read_csv(path)) == (
+        "|   flag | note   |   empty |   n |\n"
+        "|-------:|:-------|--------:|----:|\n"
+        "|      1 | a      |     nan |   1 |\n"
+        "|    nan | nan    |     nan |   2 |\n"
+        "|      0 | c      |     nan |   3 |"
+    )
+    path.write_text("flag,other\nTrue,False\n,True\nFalse,True\n")
+    assert to_markdown(read_csv(path)) == (
+        "|   flag | other   |\n"
+        "|-------:|:--------|\n"
+        "|      1 | False   |\n"
+        "|    nan | True    |\n"
+        "|      0 | True    |"
+    )
+    path.write_text('flag\nTrue\n""\nFalse\n')
+    assert to_markdown(read_csv(path)) == (
+        "|   flag |\n|-------:|\n|      1 |\n|    nan |\n|      0 |"
+    )
+    assert to_markdown(pl.DataFrame({"flag": [True, False]})) == (
+        "|   flag |\n|-------:|\n|      1 |\n|      0 |"
+    )
+
+
+def test_whole_numbers_beyond_64_bits_and_other_digits_in_a_csv_file(tmp_path):
+    path = tmp_path / "big.csv"
+    path.write_text("big,n\n12345678901234567890,1\n1,2\n")
+    frame = read_csv(path)
+    assert to_csv(frame) == "big,n\n12345678901234567890,1\n1,2\n"
+    assert (
+        to_json(frame) == '{"big":{"0":12345678901234567890,"1":1},"n":{"0":1,"1":2}}'
+    )
+    assert to_markdown(frame) == (
+        "|         big |   n |\n"
+        "|------------:|----:|\n"
+        "| 1.23457e+19 |   1 |\n"
+        "| 1           |   2 |"
+    )
+    path.write_text("big,k\n12345678901234567890,x\n1,y\n")
+    assert to_markdown(read_csv(path)) == (
+        "|                  big | k   |\n"
+        "|---------------------:|:----|\n"
+        "| 12345678901234567890 | x   |\n"
+        "|                    1 | y   |"
+    )
+    # digits that are not ASCII, and numbers too long for any integer type, are text
+    path.write_text("a,k\n٥,x\n1,y\n")
+    assert (
+        to_json(read_csv(path)) == '{"a":{"0":"\\u0665","1":"1"},"k":{"0":"x","1":"y"}}'
+    )
+    path.write_text("a,k\n" + "9" * 39 + ",x\n1,y\n")
+    assert to_csv(read_csv(path)) == "a,k\n" + "9" * 39 + ",x\n1,y\n"

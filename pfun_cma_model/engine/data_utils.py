@@ -6,6 +6,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 
 import numpy as np
 import polars as pl
+from dateutil import parser as dateutil_parser  # type: ignore[import-untyped]
 from numba import njit
 from numpy import array, interp, nan, nansum, ndarray
 
@@ -36,25 +37,168 @@ _NS_PER_DAY = 86_400_000_000_000
 # -- reading times ----------------------------------------------------------
 
 
-#: digits of a second's fraction beyond the microsecond ("…:00.123456789Z" -> "789")
-_BEYOND_MICROS = re.compile(r"(?<=[.,]\d{6})\d+")
+#: text that pandas read as a missing time
+_NAT_TEXT = frozenset(("", "NaT", "nat", "NAT", "nan", "NaN", "NAN"))
+
+#: the ISO 8601 layouts pandas read with ``format="ISO8601"``: a four-digit
+#: year, then month and day behind one repeated separator (or as eight
+#: digits), then a "T" or a space, a clock with or without colons, a fraction
+#: of a second and a "Z" or a UTC offset. Week dates and day-of-year dates
+#: are not among them.
+_ISO_TEXT = re.compile(
+    r"[ \t\n\r\f\v]*(?P<year>\d{4})"
+    r"(?:"
+    r"(?P<sep>[-/.\\ ])(?P<month>\d{1,2})(?:(?P=sep)(?P<day>\d{1,2}))?"
+    r"|(?P<cmonth>\d{2})(?P<cday>\d{2})"
+    r")?"
+    r"(?P<clock>[T ]"
+    r"(?:"
+    r"(?P<hour>\d{1,2}):(?P<minute>\d{1,2})(?::(?P<second>\d{1,2})(?:\.(?P<frac>\d*))?)?"
+    r"|(?P<chour>\d{2})(?:(?P<cminute>\d{2})(?:(?P<csecond>\d{2})(?:\.(?P<cfrac>\d*))?)?)?"
+    r")"
+    r"[ \t\n\r\f\v]*"
+    r"(?:(?P<utc>Z)[ \t\n\r\f\v]*"
+    r"|(?P<sign>[+-])(?P<zh>\d{1,2}+)(?::?(?P<zm>\d{1,2})[ \t\n\r\f\v]*)?)?"
+    r")?\Z"
+)
 
 
-def _parse_iso(text: str) -> tuple[datetime, int]:
-    """Read ISO 8601 text as a datetime plus the nanoseconds it cannot hold."""
-    text = text.strip()
-    extra = _BEYOND_MICROS.search(text)
-    if extra is None:
-        return datetime.fromisoformat(text), 0
-    nanos = int(extra.group()[:3].ljust(3, "0"))
-    return datetime.fromisoformat(text[: extra.start()] + text[extra.end() :]), nanos
+def _parse_iso(text: str) -> Optional[tuple[datetime, int]]:
+    """Read ISO 8601 text as a datetime plus the nanoseconds it cannot hold.
+
+    Returns None for text that stands for a missing time ("", "NaT", "nan").
+    """
+    if text in _NAT_TEXT:
+        return None
+    found = _ISO_TEXT.match(text)
+    if found is None:
+        raise ValueError(f"Time data {text} is not ISO8601 format")
+    part = found.groupdict()
+    day = part["day"] or part["cday"]
+    fraction = part["frac"] if part["frac"] is not None else part["cfrac"]
+    if (part["clock"] is not None and day is None) or len(fraction or "") > 18:
+        raise ValueError(f"Time data {text} is not ISO8601 format")
+    fraction = (fraction or "")[:9].ljust(9, "0")
+    zone = None
+    if part["utc"]:
+        zone = timezone.utc
+    elif part["sign"]:
+        hours, minutes = int(part["zh"]), int(part["zm"] or 0)
+        if hours >= 24 or minutes >= 60:
+            raise ValueError(f"Time data {text} is not ISO8601 format")
+        offset = timedelta(hours=hours, minutes=minutes)
+        zone = timezone(-offset if part["sign"] == "-" else offset)
+    try:
+        stamp = datetime(
+            int(part["year"]),
+            int(part["month"] or part["cmonth"] or 1),
+            int(day or 1),
+            int(part["hour"] or part["chour"] or 0),
+            int(part["minute"] or part["cminute"] or 0),
+            int(part["second"] or part["csecond"] or 0),
+            int(fraction[:6]),
+            tzinfo=zone,
+        )
+    except ValueError:
+        raise ValueError(f"Time data {text} is not ISO8601 format") from None
+    return stamp, int(fraction[6:])
 
 
-def _to_datetimes(values: Any) -> List[Optional[datetime]]:
-    """Return the values as Python datetimes (ISO 8601 text is parsed).
+_NOT_DATES = frozenset("aAmMpPtT")
+_FOUR_DIGITS = re.compile(r"(?<!\d)\d{4}(?!\d)")
+_UTC_BEFORE_OFFSET = re.compile(r"\b(?:UTC|GMT)(?=[+-]\d)")
+_GMT_WORD = re.compile(r"\bGMT\b")
+_CLOCK_ONLY = re.compile(r"\s*(?:[01]?\d|2[0-3]):[0-5]\d")
+_DAY_FIRST = re.compile(r"\s*(\d{1,2})([-/.])(\d{1,2})\2\d{4}(?!\d)")
+
+
+def _named_zone(name: Optional[str], offset: Optional[int]) -> Optional[timezone]:
+    """The zone for a name or offset found in text. Only UTC is known by name."""
+    if offset == 0:
+        return timezone.utc
+    if offset:
+        return timezone(timedelta(seconds=offset))
+    if name is not None:
+        raise ValueError(f'un-recognized timezone "{name}"')
+    return None
+
+
+def _parse_free(text: str, dayfirst: bool = False) -> Optional[tuple[datetime, int]]:
+    """Read a time written in no fixed layout, as pandas did without a format.
+
+    ISO 8601 text is read as `_parse_iso` reads it. Anything else goes to
+    dateutil, which is what pandas fell back to: "01/31/2024 01:00 PM",
+    "31 Jan 2024 13:00", "Wed, 31 Jan 2024 13:00:00 +0100". A date without a
+    year or a day is filled in from 0001-01-01, and a clock without a date is
+    taken as today. Text that is a number below 1000 is not a time.
+    """
+    if text in _NAT_TEXT:
+        return None
+    try:
+        return _parse_iso(text)
+    except ValueError:
+        pass
+    if text in _NOT_DATES:
+        raise ValueError(f"Given date string {text} not likely a datetime")
+    if not text.startswith("0"):
+        try:
+            number = float(text)
+        except ValueError:
+            pass
+        else:
+            if number < 1000:
+                raise ValueError(f"Given date string {text} not likely a datetime")
+    words = text
+    if _FOUR_DIGITS.search(words):
+        #: next to a four-digit year pandas took "UTC+01:00" as that offset
+        #: and a bare "GMT" as a word, not a zone
+        words = _GMT_WORD.sub("", _UTC_BEFORE_OFFSET.sub("", words))
+    default = datetime(1, 1, 1)
+    if _CLOCK_ONLY.match(words):
+        default = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        stamp = dateutil_parser.parse(
+            words,
+            default=default,
+            dayfirst=dayfirst,
+            yearfirst=False,
+            tzinfos=_named_zone,
+        )
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"Unknown datetime string format, unable to parse: {text}"
+        ) from exc
+    return stamp, 0
+
+
+def _free_reader(texts: Iterable[Any]) -> Any:
+    """The reader for a list of times in no fixed layout.
+
+    The first time decides whether the day is written before the month
+    ("13/01/2024"), as it did for pandas.
+    """
+    first = next((v for v in texts if isinstance(v, str) and v not in _NAT_TEXT), "")
+    found = _DAY_FIRST.match(first)
+    dayfirst = found is not None and int(found[1]) > 12 >= int(found[3])
+    if not dayfirst:
+        return _parse_free
+    return lambda text: _parse_free(text, dayfirst=True)
+
+
+def _is_missing(value: Any) -> bool:
+    """True for None and for the NaT of NumPy and pandas."""
+    if value is None:
+        return True
+    return isinstance(value, (datetime, np.datetime64)) and bool(value != value)
+
+
+def _to_datetimes(values: Any, free: bool = False) -> List[Optional[datetime]]:
+    """Return the values as Python datetimes (text is parsed).
 
     Accepts a polars column, a NumPy ``datetime64`` array, or any sequence of
-    datetimes, dates, ``datetime64`` values and ISO 8601 text.
+    datetimes, dates, ``datetime64`` values and text. Text is ISO 8601, or in
+    any layout `_parse_free` reads when ``free`` is set. A missing time comes
+    back as None.
     """
     if isinstance(values, pl.Series):
         if values.dtype == pl.String:
@@ -72,18 +216,23 @@ def _to_datetimes(values: Any) -> List[Optional[datetime]]:
             )
     elif isinstance(values, ndarray) and values.dtype.kind == "M":
         values = values.astype("datetime64[us]").tolist()
+    elif not isinstance(values, (list, tuple)):
+        values = list(values)
+    read = _free_reader(values) if free else _parse_iso
     out: List[Optional[datetime]] = []
     for v in values:
+        if _is_missing(v):
+            out.append(None)
+            continue
         if isinstance(v, np.datetime64):
             v = v.astype("datetime64[us]").item()
-        if v is None:
-            out.append(None)
-        elif isinstance(v, datetime):
+        if isinstance(v, datetime):
             out.append(v)
         elif isinstance(v, date):
             out.append(datetime(v.year, v.month, v.day))
         elif isinstance(v, str):
-            out.append(_parse_iso(v)[0])
+            parsed = read(v)
+            out.append(None if parsed is None else parsed[0])
         elif isinstance(v, (bool, np.bool_)):
             raise TypeError(f"cannot read {v!r} as a datetime")
         else:
@@ -95,6 +244,49 @@ def _utc_micros(stamp: datetime) -> int:
     """Microseconds since the Unix epoch. A naive datetime is taken as UTC."""
     delta = stamp - (_EPOCH_NAIVE if stamp.tzinfo is None else _EPOCH_UTC)
     return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _epoch_ns_and_gaps(values: Any, free: bool = False) -> tuple[ndarray, ndarray]:
+    """Nanoseconds since the Unix epoch (UTC), and which of the times are missing.
+
+    Reads any input `_to_datetimes` reads. Nanosecond precision is kept for
+    polars and NumPy datetimes and for text with more than six fractional
+    digits. Naive times are taken as UTC. A missing time counts as 0
+    nanoseconds and is marked in the second array.
+    """
+    if isinstance(values, pl.Series) and isinstance(values.dtype, pl.Datetime):
+        stamps = values
+        if values.dtype.time_zone is None:  # type: ignore[union-attr]
+            stamps = values.dt.replace_time_zone("UTC")
+        counts = stamps.cast(pl.Datetime("ns", "UTC")).cast(pl.Int64).fill_null(0)
+        return counts.to_numpy().astype(np.int64), values.is_null().to_numpy()
+    if isinstance(values, ndarray) and values.dtype.kind == "M":
+        missing = np.isnat(values)
+        ns = values.astype("datetime64[ns]").astype(np.int64)
+        return np.where(missing, 0, ns), missing
+    if isinstance(values, pl.Series):
+        values = values.to_list()
+    elif not isinstance(values, (list, tuple)):
+        values = list(values)
+    read = _free_reader(values) if free else _parse_iso
+    out, gaps = [], []
+    for v in values:
+        parsed = None
+        if _is_missing(v):
+            pass
+        elif isinstance(v, np.datetime64):
+            parsed = (None, int(v.astype("datetime64[ns]").astype(np.int64)))
+        elif isinstance(v, str):
+            text = read(v)
+            if text is not None:
+                parsed = (None, _utc_micros(text[0]) * 1000 + text[1])
+        else:
+            #: a pandas Timestamp also carries nanoseconds
+            nanos = getattr(v, "nanosecond", 0) if isinstance(v, datetime) else 0
+            parsed = (None, _utc_micros(_to_datetimes([v])[0]) * 1000 + nanos)  # type: ignore[arg-type]
+        gaps.append(parsed is None)
+        out.append(0 if parsed is None else parsed[1])
+    return array(out, dtype=np.int64), array(gaps, dtype=bool)
 
 
 def _epoch_ns(values: Any) -> ndarray:
@@ -110,20 +302,10 @@ def _epoch_ns(values: Any) -> ndarray:
         return stamps.cast(pl.Datetime("ns", "UTC")).cast(pl.Int64).to_numpy()
     if isinstance(values, ndarray) and values.dtype.kind == "M":
         return values.astype("datetime64[ns]").astype(np.int64)
-    if isinstance(values, pl.Series):
-        values = values.to_list()
-    out = []
-    for v in values:
-        if isinstance(v, np.datetime64):
-            out.append(int(v.astype("datetime64[ns]").astype(np.int64)))
-        elif isinstance(v, str):
-            stamp, nanos = _parse_iso(v)
-            out.append(_utc_micros(stamp) * 1000 + nanos)
-        else:
-            #: a pandas Timestamp also carries nanoseconds
-            nanos = getattr(v, "nanosecond", 0) if isinstance(v, datetime) else 0
-            out.append(_utc_micros(_to_datetimes([v])[0]) * 1000 + nanos)  # type: ignore[arg-type]
-    return array(out, dtype=np.int64)
+    ns, gaps = _epoch_ns_and_gaps(values)
+    if gaps.any():
+        raise AttributeError("'NoneType' object has no attribute 'tzinfo'")
+    return ns
 
 
 def _time_ns(series: pl.Series) -> ndarray:
@@ -205,42 +387,62 @@ def reindex_as_data(
 
 
 def to_decimal_days(ixs: Any) -> ndarray:
-    """convert datetimes -> array[float] (decimal days)"""
+    """convert datetimes -> array[float] (decimal days; NaN for a missing time)"""
     return array(
         [
-            (ix.year * 365.0) + ix.timetuple().tm_yday + (ix.hour / 24.0)  # type: ignore[union-attr]
-            for ix in _to_datetimes(ixs)
+            (
+                nan
+                if ix is None
+                else (ix.year * 365.0) + ix.timetuple().tm_yday + (ix.hour / 24.0)
+            )
+            for ix in _to_datetimes(ixs, free=True)
         ],
         dtype=float,
     )
 
 
 def to_decimal_hours(ixs: Any) -> ndarray:
-    """convert datetimes -> array[float] (decimal hours)"""
+    """convert datetimes -> array[float] (decimal hours; 0.0 for a missing time)"""
     return array(
         [
-            nansum(
-                [
-                    ix.year * 365.0 * 24.0,  # type: ignore[union-attr]
-                    ix.timetuple().tm_yday * 24.0,  # type: ignore[union-attr]
-                    ix.hour,  # type: ignore[union-attr]
-                    (ix.minute / 60.0),  # type: ignore[union-attr]
-                    (ix.second / 3600.0),  # type: ignore[union-attr]
-                ]
+            (
+                0.0
+                if ix is None
+                else nansum(
+                    [
+                        ix.year * 365.0 * 24.0,
+                        ix.timetuple().tm_yday * 24.0,
+                        ix.hour,
+                        (ix.minute / 60.0),
+                        (ix.second / 3600.0),
+                    ]
+                )
             )
-            for ix in _to_datetimes(ixs)
+            for ix in _to_datetimes(ixs, free=True)
         ],
         dtype=float,
     )
 
 
 def to_decimal_secs(ixs: Any) -> ndarray:
-    stamps = _to_datetimes(ixs)
+    """convert datetimes -> array[float] (decimal seconds, counted on from the first)
+
+    The first value is the first time in decimal hours, as seconds. Each
+    later value adds the time elapsed since the sample before it. A step
+    into or out of a missing time adds nothing, and gives the first value.
+    """
+    if not isinstance(ixs, (pl.Series, ndarray, list, tuple)):
+        ixs = list(ixs)
+    stamps = _to_datetimes(ixs, free=True)
     #: elapsed time between samples, from UTC instants (so a DST change in a
     #: local time zone does not add or drop an hour)
-    steps = np.diff(_epoch_ns(ixs)) / 1_000_000_000
-    secs = np.concatenate([[0.0], np.cumsum(steps)])
-    return 3600.0 * to_decimal_hours(stamps)[0] + secs
+    time_ns, gaps = _epoch_ns_and_gaps(ixs, free=True)
+    steps = np.diff(time_ns) / 1_000_000_000
+    broken = gaps[1:] | gaps[:-1]
+    steps[broken] = 0.0
+    elapsed = np.cumsum(steps)
+    elapsed[broken] = 0.0
+    return 3600.0 * to_decimal_hours(stamps)[0] + np.concatenate([[0.0], elapsed])
 
 
 def _ns_to_decimal_hours(ns: ndarray) -> ndarray:
@@ -281,11 +483,23 @@ def dt_to_decimal_secs(dt: timedelta) -> float:
 
 
 def to_tod_hours(ixs: Any) -> ndarray:
-    """convert datetimes -> array[float] (decimal hours, [0.0, 23.99])"""
+    """convert datetimes -> array[float] (decimal hours, [0.0, 23.99])
+
+    A missing time in a column or an array gives NaN. In a plain list a
+    ``None`` is not a time, and raises AttributeError.
+    """
+    if not isinstance(ixs, (pl.Series, ndarray, list, tuple)):
+        ixs = list(ixs)
+    if not isinstance(ixs, (pl.Series, ndarray)) and any(ix is None for ix in ixs):
+        raise AttributeError("'NoneType' object has no attribute 'hour'")
     return array(
         [
-            float(tix.hour + (tix.minute / 60.0) + (tix.second / 3600.0))  # type: ignore[union-attr]
-            for tix in _to_datetimes(ixs)
+            (
+                nan
+                if tix is None
+                else float(tix.hour + (tix.minute / 60.0) + (tix.second / 3600.0))
+            )
+            for tix in _to_datetimes(ixs, free=True)
         ],
         dtype=float,
     )
@@ -373,6 +587,9 @@ def interp_missing_data(
     """
     if isinstance(df, pl.Series):
         df = df.to_frame()
+    if df.height == 0:
+        #: the pandas version looked at the first row label
+        raise IndexError("index 0 is out of bounds for axis 0 with size 0")
     xall = _index_seconds(df[index])
     if cols is None:
         cols = []
@@ -504,15 +721,82 @@ def downsample_data(
     return pl.DataFrame(columns)
 
 
-def _first_utcoffset_or_gap(display: Any, system: Any) -> float:
+def _has_dt_accessor(local: pl.Series) -> bool:
+    """True for a ``ts_local`` column that can stand in for ``ts_utc``.
+
+    That is a datetime column, or ISO 8601 text in which the first time
+    carries a UTC offset (which is also how `as_frame` hands on datetimes
+    whose offset polars has no zone for).
+    """
+    if isinstance(local.dtype, pl.Datetime):
+        return True
+    if local.dtype != pl.String:
+        return False
+    first = None
+    try:
+        for text in local.to_list():
+            parsed = None if text is None else _parse_iso(text)
+            if first is None and parsed is not None:
+                first = parsed[0]
+    except ValueError:
+        return False
+    return first is not None and first.tzinfo is not None
+
+
+def _is_naive(local: pl.Series, as_iso_text: bool) -> bool:
+    """True when a column of local times carries no time zone or UTC offset.
+
+    A datetime column says so itself, whatever is missing from it. The
+    ``time`` column was read as ISO 8601 text (``as_iso_text``), where the
+    first time that is not missing decides, and a column with nothing but
+    missing times has no offset. For anything else the first row decides.
+    """
+    if isinstance(local.dtype, pl.Datetime):
+        return local.dtype.time_zone is None
+    if len(local) == 0:
+        return as_iso_text
+    if as_iso_text and local.dtype in (pl.String, pl.Null):
+        for text in local.to_list():
+            parsed = None if text is None else _parse_iso(text)
+            if parsed is not None:
+                return parsed[0].tzinfo is None
+        return True
+    first = _to_datetimes(local[:1])[0]
+    return first is not None and first.tzinfo is None
+
+
+def _first_display_time(display: pl.Series) -> Optional[datetime]:
+    """The first display time, read the way pandas read the display column.
+
+    pandas read this column without a fixed format, so text may be in any
+    layout `_parse_free` reads, and whole numbers count nanoseconds since
+    1970. Every row of a text column has to be a time (or missing), although
+    only the first one is used.
+    """
+    if display.dtype == pl.Null:
+        return None
+    if display.dtype == pl.Object:
+        first = next((v for v in display.to_list() if v is not None), None)
+        raise TypeError(f"{type(first)} is not convertible to datetime")
+    if display.dtype == pl.String:
+        stamps = _to_datetimes(display, free=True)
+        return stamps[0] if stamps else None
+    if display.dtype.is_numeric() and len(display) > 0:
+        first = display[0]
+        if first is None or first != first:
+            return None
+        return _EPOCH_NAIVE + timedelta(microseconds=int(first) // 1000)
+    return _to_datetimes(display[:1])[0] if len(display) > 0 else None
+
+
+def _utcoffset_or_gap(display0: datetime, system: Any) -> float:
     """The timezone offset used to shift the data, from its first sample.
 
     If the first display time carries a UTC offset, that offset (seconds) is
     returned. Otherwise the gap between the first display time and the
     first system time is returned in hours.
     """
-    display0 = _to_datetimes(display[:1])[0]
-    offset = display0.utcoffset()  # type: ignore[union-attr]
+    offset = display0.utcoffset()
     if offset is not None:
         return offset.total_seconds()
     system0 = _to_datetimes(system[:1])[0]
@@ -549,11 +833,14 @@ def format_data(
             "Perhaps this data has already been formatted?"
         )
     columns: Dict[str, Any] = {name: df[name] for name in df.columns}
-    if not any(["ts_utc" in columns, "ts_local" in columns]):
+    only_time = not any(["ts_utc" in columns, "ts_local" in columns])
+    if only_time:
         columns["ts_local"] = columns["time"]
     if "ts_utc" not in columns:
-        local0 = _to_datetimes(columns["ts_local"][:1])
-        if len(local0) > 0 and local0[0] is not None and local0[0].tzinfo is None:
+        if not only_time and not _has_dt_accessor(columns["ts_local"]):
+            #: pandas reached for the column's datetime accessor here
+            raise AttributeError("Can only use .dt accessor with datetimelike values")
+        if _is_naive(columns["ts_local"], as_iso_text=only_time):
             raise TypeError(
                 "Cannot convert tz-naive timestamps, use tz_localize to localize"
             )
@@ -562,19 +849,25 @@ def format_data(
         columns["systemTime"] = columns["ts_utc"]
     if "displayTime" not in columns:
         columns["displayTime"] = columns["ts_local"]
-    #: a missing time stops the formatting, with the errors the pandas version gave
-    display = columns["displayTime"]
-    if tz_offset is None and len(display) > 0 and display[0] is None:
-        raise ValueError("NaTType does not support utcoffset")
-    if columns["systemTime"].null_count() > 0:
-        raise AttributeError("'NaTType' object has no attribute 'components'")
     #: input time (utc, tz-aware)
-    time_ns = _time_ns(columns["systemTime"])
+    system, display = columns["systemTime"], columns["displayTime"]
+    time_ns, gaps = _epoch_ns_and_gaps(system)
+    #: the display times only give the offset, but every one of them is read
+    display0 = (
+        _to_datetimes(system[:1])[0]
+        if display is system and len(system) > 0
+        else _first_display_time(display)
+    )
+    #: a missing time stops the formatting, with the errors the pandas version gave
+    if tz_offset is None and len(display) > 0 and display0 is None:
+        raise ValueError("NaTType does not support utcoffset")
+    if gaps.any():
+        raise AttributeError("'NaTType' object has no attribute 'components'")
     #: compute the tz_offset if not given
     if tz_offset is None:
-        tz_offset = _first_utcoffset_or_gap(
-            columns["displayTime"], columns["systemTime"]
-        )
+        if len(display) == 0:
+            raise IndexError("list index out of range")
+        tz_offset = _utcoffset_or_gap(display0, system)  # type: ignore[arg-type]
     #: offset using tz_offset
     time_ns = time_ns + int((tz_offset * 3600) * 1_000_000_000)
     tod = _tod_hours_from_ns(time_ns)
