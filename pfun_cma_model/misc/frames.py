@@ -377,14 +377,53 @@ class _RecordLines:
     def __init__(self, lines: Iterable[str]):
         self._lines = iter(lines)
         self.current: list[str] = []
+        self.count = 0  #: lines read so far
+        self.exhausted = False  #: the file has no more lines
 
     def __iter__(self):
         return self
 
     def __next__(self) -> str:
-        line = next(self._lines)
+        try:
+            line = next(self._lines)
+        except StopIteration:
+            self.exhausted = True
+            raise
+        self.count += 1
         self.current.append(line)
         return line
+
+    def eof_inside_quotes(self) -> ValueError:
+        """The error pandas raised for a file that ends inside a quoted cell."""
+        start = self.count - len(self.current)
+        return ValueError(
+            f"Error tokenizing data. C error: EOF inside string starting at row {start}"
+        )
+
+
+def _ends_inside_quotes(text: str) -> bool:
+    """True if `text` (one CSV record) ends inside a quoted cell.
+
+    A quote opens a quoted cell only at the start of a cell, and ``""`` inside
+    one is a quote, the rules ``csv.reader`` follows.
+    """
+    at, end, cell_start = 0, len(text), True
+    while at < end:
+        if text[at] == '"' and cell_start:
+            while True:
+                close = text.find('"', at + 1)
+                if close < 0:
+                    return True
+                if not text.startswith('"', close + 1):
+                    break
+                at = close + 1  # a doubled quote
+            at, cell_start = close + 1, False
+            continue
+        stop = _FIELD_END.search(text, at)
+        if stop is None:
+            return False
+        at, cell_start = stop.end(), True
+    return False
 
 
 _FIELD_END = re.compile(r"[,\r\n]")
@@ -413,7 +452,9 @@ def _long_record(lines: _RecordLines) -> list[str]:
         line = next(taken, None)
         if line is None:
             line = next(lines, None)
-        if line is None:  # the file ends inside quotes
+        if line is None:  # the file ends inside quotes, which pandas refused
+            if state == _IN_QUOTES:
+                raise lines.eof_inside_quotes()
             close_cell()
             break
         at, end = 0, len(line)
@@ -491,6 +532,11 @@ def _csv_records(lines: _RecordLines) -> Iterator[list[str]]:
             if "field larger than field limit" not in str(exc):
                 raise
             record = _long_record(lines)
+        else:
+            #: csv.reader closes a cell that is still open at the end of the
+            #: file; pandas refused such a file instead of taking in the rest
+            if lines.exhausted and _ends_inside_quotes("".join(lines.current)):
+                raise lines.eof_inside_quotes()
         yield record
 
 

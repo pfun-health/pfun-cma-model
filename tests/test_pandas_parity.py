@@ -1266,7 +1266,7 @@ def test_long_records_are_split_exactly_as_the_csv_module_splits_them():
     from pfun_cma_model.misc.frames import _csv_records, _RecordLines
 
     text = (
-        'a,"b\n' 'c""d",e\r\n' "\n" ",x,\r" '"p"q,"r" s,"t""",\n' '"open\n' "to the end"
+        'a,"b\n' 'c""d",e\r\n' "\n" ",x,\r" '"p"q,"r" s,"t""",\n' '"open\n' 'to the end"'
     )
     lines = io.StringIO(text, newline="").readlines()
     expected = list(csv.reader(lines))
@@ -1281,6 +1281,16 @@ def test_long_records_are_split_exactly_as_the_csv_module_splits_them():
         csv.field_size_limit(limit)
     assert found == expected
     assert found[0] == ["a", 'b\nc"d', "e"] and found[-1] == ["open\nto the end"]
+    #: a quote still open at the end of the file is refused on both paths, as by pandas
+    for limit_now in (limit, 0):
+        csv.field_size_limit(limit_now)
+        try:
+            records = _RecordLines(iter(lines[:-1] + ["to the end"]))
+            with pytest.raises(ValueError, match="EOF inside string"):
+                for _ in _csv_records(records):
+                    records.current.clear()
+        finally:
+            csv.field_size_limit(limit)
 
 
 # -- Markdown with gaps ---------------------------------------------------------
@@ -1341,3 +1351,62 @@ def test_whole_numbers_beyond_64_bits_and_other_digits_in_a_csv_file(tmp_path):
     )
     path.write_text("a,k\n" + "9" * 39 + ",x\n1,y\n")
     assert to_csv(read_csv(path)) == "a,k\n" + "9" * 39 + ",x\n1,y\n"
+
+
+@pytest.mark.parametrize(
+    ("zone", "want_times"),
+    [
+        (None, ["2024-01-01T00:00:00", "2024-01-01T02:30:00", "2024-01-01T05:00:00"]),
+        ("Europe/Berlin", ["2024-01-01T00:00:00+01:00", "2024-01-01T02:30:00+01:00", "2024-01-01T05:00:00+01:00"]),
+    ],
+)
+def test_downsample_data_leaves_out_rows_without_a_time(zone, want_times):
+    # pandas' resample skipped NaT rows; the reading beside a missing time is dropped with it
+    hours = [0, 1, None, 3, 4, 5]
+    times = pl.Series(
+        "time",
+        [None if h is None else datetime(2024, 1, 1) + timedelta(hours=h) for h in hours],
+        dtype=pl.Datetime("us"),
+    )
+    if zone is not None:
+        times = times.dt.replace_time_zone(zone)
+    out = downsample_data(pl.DataFrame([times, pl.Series("G", [0.0, 1.5, 3.0, 4.5, 6.0, 7.5])]), N=3)
+    assert [t.isoformat() for t in out["time"].to_list()] == want_times
+    assert out["G"].to_list() == [0.75, 5.25, 7.5]
+
+
+def test_estimate_mealtimes_leaves_out_readings_without_a_time():
+    # pandas turned a NaN `t` (or a NaT `dt`) into NaT, which resample skipped
+    t = [0.5, 2.0, float("nan"), 7.0, 9.5, 12.0, 15.0, 18.0, 21.0, 23.0]
+    glucose = [80.0, 120.0, 95.0, 140.0, 100.0, 160.0, 90.0, 150.0, 110.0, 85.0]
+    numeric = pl.DataFrame({"t": t, "G": glucose})
+    assert estimate_mealtimes(numeric, tm_freq="2h", n_meals=3).tolist() == pytest.approx([14.45, 18.45, 20.45])
+    assert estimate_mealtimes(numeric, tm_freq="3h", n_meals=3).tolist() == pytest.approx([9.45, 15.45, 21.45])
+    durations = pl.Series(
+        "dt", [None if h != h else timedelta(hours=h) for h in t], dtype=pl.Duration("us")
+    )
+    with_dt = numeric.with_columns(durations)
+    assert estimate_mealtimes(with_dt, tm_freq="2h", n_meals=3).tolist() == pytest.approx([14.45, 18.45, 20.45])
+
+
+@pytest.mark.parametrize(
+    ("text", "row"),
+    [
+        ('t,G\n1,100\n2,110,"truncated\n', 2),
+        ('t,G\n1,"100\n2,110\n3,120\n', 1),  # the open quote would swallow the later readings
+        ('t,G\n1,100\n2,"110', 2),
+        ('t,"G\n1,100\n', 0),
+        ('t,G\n1,"' + "x" * 200_000 + "\n", 1),  # also for a cell past the csv module's limit
+    ],
+)
+def test_read_csv_refuses_a_file_that_ends_inside_quotes(tmp_path, text, row):
+    path = tmp_path / "open.csv"
+    path.write_text(text, newline="")
+    with pytest.raises(ValueError, match=f"EOF inside string starting at row {row}"):
+        read_csv(path)
+
+
+def test_read_csv_still_reads_quotes_that_are_closed(tmp_path):
+    path = tmp_path / "closed.csv"
+    path.write_text('t,note\n1,"a\nb"\n2,"1""0"\n3,"c"', newline="")
+    assert read_csv(path)["note"].to_list() == ["a\nb", '1"0', "c"]

@@ -694,7 +694,11 @@ def downsample_data(
       Bins are counted from midnight of the first day in the time zone of the ``index`` column, and the returned times keep that time zone (naive times stay naive).
     """
     times = df[index]
-    time_ns = _time_ns(times)
+    time_ns, missing = _epoch_ns_and_gaps(times)
+    if missing.any():
+        #: rows without a time fall in no bin, as NaT rows did in pandas' resample
+        df = df.filter(pl.Series(~missing))
+        time_ns = time_ns[~missing]
     tmin, tmax = int(time_ns.min()), int(time_ns.max())
     #: end up with N samples
     freq = _downsample_freq_ns(tmin, tmax, N)

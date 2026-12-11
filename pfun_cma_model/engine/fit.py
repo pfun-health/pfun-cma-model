@@ -251,10 +251,16 @@ def estimate_mealtimes(
     df = as_frame(data)
     y = _float_column(df[ycol])
     if "dt" in df.columns and isinstance(df["dt"].dtype, pl.Duration):
-        dt_ns = df["dt"].cast(pl.Duration("ns")).cast(pl.Int64).to_numpy()
+        dt = df["dt"].cast(pl.Duration("ns")).cast(pl.Int64)
+        has_time = dt.is_not_null().to_numpy()
+        dt_ns = dt.fill_null(0).to_numpy().astype(np.int64)[has_time]
     else:
         # ! 'h' to indicate hours
-        dt_ns = hours_to_duration_ns(_float_column(df["t"]))
+        hours = _float_column(df["t"])
+        has_time = ~np.isnan(hours)
+        dt_ns = hours_to_duration_ns(hours[has_time])
+    #: readings without a time fall in no window, as NaT rows did in pandas' resample
+    y = y[has_time]
     if not bool((dt_ns[1:] >= dt_ns[:-1]).all()):
         order = np.argsort(dt_ns, kind="stable")
         y, dt_ns = y[order], dt_ns[order]
