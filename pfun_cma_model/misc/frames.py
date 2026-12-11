@@ -1,0 +1,530 @@
+"""Helpers for the polars tables used across the package.
+
+The model used to hand out pandas DataFrames, and the API sent their
+``to_json()`` / ``to_csv()`` / ``to_html()`` text to clients. These helpers
+write polars tables out in those same formats, so the text clients receive
+does not change.
+
+A polars table has no index. Where the old tables had one (elapsed time for
+a model solution, ``t`` for calculated glucose and for formatted data), it is
+now an ordinary column, and its name is passed to these helpers as ``index``.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+import re
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from html import escape as html_escape
+from os import PathLike
+from typing import Any, Iterable, Literal, Mapping, Sequence
+
+import numpy as np
+import polars as pl
+
+__all__ = [
+    "as_frame",
+    "hours_to_duration_ns",
+    "json_float",
+    "normalized_dict",
+    "read_csv",
+    "timedelta_str",
+    "to_csv",
+    "to_html",
+    "to_json",
+    "to_markdown",
+]
+
+# Values that mark a missing cell in a CSV file (the defaults of pandas.read_csv).
+CSV_NULL_VALUES = [
+    "",
+    "#N/A",
+    "#N/A N/A",
+    "#NA",
+    "-1.#IND",
+    "-1.#QNAN",
+    "-NaN",
+    "-nan",
+    "1.#IND",
+    "1.#QNAN",
+    "<NA>",
+    "N/A",
+    "NA",
+    "NULL",
+    "NaN",
+    "None",
+    "n/a",
+    "nan",
+    "null",
+]
+
+_NS_PER_HOUR = 3_600_000_000_000
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+# -- building tables --------------------------------------------------------
+
+
+def as_frame(data: Any) -> pl.DataFrame:
+    """Return ``data`` as a polars DataFrame.
+
+    Accepts a polars DataFrame (returned as is), a mapping of column name to
+    values, a mapping of column name to ``{row label: value}`` (the shape of
+    ``DataFrame.to_json()``), a list of records, or any table object with a
+    ``to_dict(orient="list")`` method.
+    """
+    if isinstance(data, pl.DataFrame):
+        return data
+    if isinstance(data, pl.LazyFrame):
+        return data.collect()
+    if isinstance(data, Mapping):
+        if len(data) > 0 and all(isinstance(v, Mapping) for v in data.values()):
+            labels: dict[Any, None] = {}
+            for column in data.values():
+                for label in column:
+                    labels.setdefault(label, None)
+            data = {
+                name: [column.get(label) for label in labels]
+                for name, column in data.items()
+            }
+        return pl.DataFrame(dict(data), strict=False)
+    if hasattr(data, "to_dict") and not isinstance(data, (list, tuple)):
+        return pl.DataFrame(data.to_dict(orient="list"), strict=False)
+    return pl.DataFrame(data, strict=False)
+
+
+def _pandas_style_names(header: Sequence[str]) -> list[str]:
+    """Name CSV columns the way pandas.read_csv does.
+
+    A blank name becomes ``Unnamed: <position>`` and a repeated name gets a
+    ``.1``, ``.2``, ... suffix. Named columns keep their names ahead of
+    unnamed ones.
+    """
+    names = list(header)
+    unnamed = [i for i, name in enumerate(names) if name == ""]
+    for i in unnamed:
+        names[i] = f"Unnamed: {i}"
+    counts: dict[str, int] = defaultdict(int)
+    order = [i for i in range(len(names)) if i not in unnamed] + unnamed
+    for i in order:
+        col = names[i]
+        old_col = col
+        cur_count = counts[col]
+        if cur_count > 0:
+            while cur_count > 0:
+                counts[old_col] = cur_count + 1
+                col = f"{old_col}.{cur_count}"
+                if col in names:
+                    cur_count += 1
+                else:
+                    cur_count = counts[col]
+        names[i] = col
+        counts[col] = cur_count + 1
+    return names
+
+
+class _RecordLines:
+    """Iterate over a file's lines, keeping the lines of the current record."""
+
+    def __init__(self, lines: Iterable[str]):
+        self._lines = iter(lines)
+        self.current: list[str] = []
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> str:
+        line = next(self._lines)
+        self.current.append(line)
+        return line
+
+
+def read_csv(path: str | PathLike) -> pl.DataFrame:
+    """Read a CSV file into a polars DataFrame, as pandas.read_csv would.
+
+    The whole file is used to work out column types, the markers pandas
+    treats as missing become nulls, blank lines are skipped, and blank or
+    repeated column names are renamed the way pandas renames them.
+    """
+    kept = io.BytesIO()
+    text = io.TextIOWrapper(kept, encoding="utf-8", newline="")
+    writer = csv.writer(text, lineterminator="\n")
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        lines = _RecordLines(f)
+        first = True
+        for record in csv.reader(lines):
+            is_blank = not "".join(lines.current).strip()
+            lines.current.clear()
+            if is_blank:
+                continue
+            if first:
+                record = _pandas_style_names(record)
+                first = False
+            writer.writerow(record)
+    text.flush()
+    text.detach()
+    kept.seek(0)
+    return pl.read_csv(kept, null_values=CSV_NULL_VALUES, infer_schema_length=None)
+
+
+# -- time helpers -----------------------------------------------------------
+
+
+def hours_to_duration_ns(hours: Any) -> np.ndarray:
+    """Convert decimal hours to whole nanoseconds.
+
+    Follows ``pandas.to_timedelta(hours, unit="h")``: the fraction of an hour
+    is rounded to 12 decimal places before it is scaled, and the result is
+    cut off (not rounded) to a whole nanosecond.
+    """
+    values = np.atleast_1d(np.asarray(hours, dtype=float))
+    base = np.trunc(values)
+    frac = np.round(values - base, 12)
+    return base.astype(np.int64) * _NS_PER_HOUR + (frac * _NS_PER_HOUR).astype(np.int64)
+
+
+def timedelta_str(nanoseconds: int) -> str:
+    """Format a duration given in nanoseconds like ``str(pandas.Timedelta)``."""
+    days, rem = divmod(int(nanoseconds), 86_400_000_000_000)
+    hours, rem = divmod(rem, 3_600_000_000_000)
+    minutes, rem = divmod(rem, 60_000_000_000)
+    seconds, rem = divmod(rem, 1_000_000_000)
+    sign = "+" if days < 0 else ""
+    out = f"{days} days {sign}{hours:02d}:{minutes:02d}:{seconds:02d}"
+    if rem:
+        micros, nanos = divmod(rem, 1000)
+        out += f".{micros:06d}"
+        if nanos:
+            out += f"{nanos:03d}"
+    return out
+
+
+def _duration_ns(series: pl.Series) -> list[int | None]:
+    return series.cast(pl.Duration("ns")).cast(pl.Int64).to_list()
+
+
+def _datetime_ms(series: pl.Series) -> list[int | None]:
+    """Whole milliseconds since the Unix epoch (pandas' JSON date format)."""
+    micros = series.cast(pl.Datetime("us", series.dtype.time_zone)).cast(pl.Int64)  # type: ignore[union-attr]
+    return [None if v is None else v // 1000 for v in micros.to_list()]
+
+
+# -- JSON -------------------------------------------------------------------
+
+_POW10 = 10**10
+
+
+def json_float(value: float | None) -> str:
+    """Write a float the way ``DataFrame.to_json()`` does.
+
+    Numbers are rounded to 10 decimal places, whole numbers keep a ``.0``,
+    very large or very small numbers use exponent notation, and NaN and
+    infinity become ``null``.
+    """
+    if value is None or value != value or value in (math.inf, -math.inf):
+        return "null"
+    negative = value < 0
+    if negative:
+        value = -value
+    if value > 1e16 - 1 or (value != 0.0 and value < 1e-15):
+        return "%.10g" % (-value if negative else value)
+    whole = int(value)
+    scaled = (value - whole) * 1e10
+    frac = int(scaled)
+    diff = scaled - frac
+    if diff > 0.5:
+        frac += 1
+    elif diff == 0.5 and (frac == 0 or frac & 1):
+        frac += 1
+    if frac >= _POW10:
+        frac = 0
+        whole += 1
+    if frac:
+        text = f"{whole}." + f"{frac:010d}".rstrip("0")
+    else:
+        text = f"{whole}.0"
+    return "-" + text if negative else text
+
+
+def _json_str(value: str) -> str:
+    return json.dumps(value).replace("/", "\\/")
+
+
+def _json_values(series: pl.Series) -> list[str]:
+    """One JSON token per value of a column."""
+    dtype = series.dtype
+    if dtype.is_float():
+        return [json_float(v) for v in series.to_list()]
+    if dtype.is_integer():
+        return ["null" if v is None else str(v) for v in series.to_list()]
+    if dtype == pl.Boolean:
+        return [
+            "null" if v is None else ("true" if v else "false")
+            for v in series.to_list()
+        ]
+    if isinstance(dtype, pl.Datetime):
+        return ["null" if v is None else str(v) for v in _datetime_ms(series)]
+    if isinstance(dtype, pl.Duration):
+        return [
+            "null" if v is None else str(v // 1_000_000) for v in _duration_ns(series)
+        ]
+    if dtype == pl.Null:
+        return ["null"] * len(series)
+    out = []
+    for v in series.to_list():
+        if v is None:
+            out.append("null")
+        elif isinstance(v, bool):
+            out.append("true" if v else "false")
+        elif isinstance(v, float):
+            out.append(json_float(v))
+        elif isinstance(v, int):
+            out.append(str(v))
+        else:
+            out.append(_json_str(str(v)))
+    return out
+
+
+def _json_keys(series: pl.Series) -> list[str]:
+    """Row labels as JSON object keys (without the quotes)."""
+    dtype = series.dtype
+    if isinstance(dtype, pl.Duration):
+        return [str(v // 1_000_000) for v in _duration_ns(series)]  # type: ignore[operator]
+    if isinstance(dtype, pl.Datetime):
+        return [str(v) for v in _datetime_ms(series)]
+    if dtype.is_float():
+        return [repr(float(v)) for v in series.to_list()]
+    return [str(v) for v in series.to_list()]
+
+
+def to_json(
+    df: pl.DataFrame,
+    index: str | None = None,
+    orient: Literal["columns", "records"] = "columns",
+    keep_index_column: bool = False,
+) -> str:
+    """Write a table as JSON text, in the layout of ``DataFrame.to_json()``.
+
+    Arguments:
+        df: the table.
+        index: name of the column holding the row labels (the old pandas
+            index). With ``orient="columns"`` its values become the keys of
+            each column's object; without it the keys are the row numbers.
+        orient: ``"columns"`` gives ``{column: {row label: value}}``,
+            ``"records"`` gives ``[{column: value}, ...]``.
+        keep_index_column: also write the ``index`` column as a column of
+            its own (for tables that were indexed by one of their columns).
+    """
+    columns = [
+        c for c in df.columns if c != index or keep_index_column or orient == "records"
+    ]
+    values = {c: _json_values(df[c]) for c in columns}
+    if orient == "records":
+        names = [_json_str(c) for c in columns]
+        rows = (
+            "{" + ",".join(f"{n}:{values[c][i]}" for n, c in zip(names, columns)) + "}"
+            for i in range(df.height)
+        )
+        return "[" + ",".join(rows) + "]"
+    if index is None:
+        keys = [str(i) for i in range(df.height)]
+    else:
+        keys = _json_keys(df[index])
+        if len(set(keys)) != len(keys):
+            raise ValueError("DataFrame index must be unique for orient='columns'.")
+    quoted = [_json_str(k) for k in keys]
+    parts = []
+    for c in columns:
+        body = ",".join(f"{k}:{v}" for k, v in zip(quoted, values[c]))
+        parts.append(f"{_json_str(c)}:{{{body}}}")
+    return "{" + ",".join(parts) + "}"
+
+
+def _label_strings(series: pl.Series) -> list[str]:
+    dtype = series.dtype
+    if isinstance(dtype, pl.Duration):
+        return [timedelta_str(v) for v in _duration_ns(series)]  # type: ignore[arg-type]
+    return [str(v) for v in series.to_list()]
+
+
+def normalized_dict(
+    df: pl.DataFrame, index: str | None = None, keep_index_column: bool = False
+) -> dict:
+    """Flatten a table to ``{"<column>.<row label>": {0: value}}``.
+
+    This is the shape ``pandas.json_normalize(df.to_dict()).to_dict()`` gave,
+    which the fit result uses when it is dumped as a plain dict. ``index``
+    and ``keep_index_column`` mean the same as in :func:`to_json`.
+    """
+    if index is None:
+        labels = [str(i) for i in range(df.height)]
+    else:
+        labels = _label_strings(df[index])
+    out: dict[str, dict[int, Any]] = {}
+    for c in df.columns:
+        if c == index and not keep_index_column:
+            continue
+        column = df[c]
+        cells = column.to_list()
+        if column.dtype.is_float() or column.dtype == pl.String:
+            cells = [math.nan if v is None else v for v in cells]
+        for label, value in zip(labels, cells):
+            out[f"{c}.{label}"] = {0: value}
+    return out
+
+
+# -- CSV / HTML / Markdown --------------------------------------------------
+
+
+def _csv_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        return "" if value != value else repr(value)
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, datetime):
+        return value.isoformat(sep=" ")
+    return str(value)
+
+
+def to_csv(
+    df: pl.DataFrame, header: bool = True, columns: Sequence[str] | None = None
+) -> str:
+    """Write a table as CSV text, as ``DataFrame.to_csv(index=False)`` does.
+
+    Floats are written with their shortest exact text (``7.0``, ``1e-05``),
+    booleans as ``True`` / ``False`` and missing values as empty cells.
+    """
+    names = list(columns) if columns is not None else df.columns
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    if header:
+        writer.writerow(names)
+    cells = [[_csv_cell(v) for v in df[c].to_list()] for c in names]
+    writer.writerows(zip(*cells))
+    return out.getvalue()
+
+
+_NUMBER_WITH_DECIMAL = re.compile(r"^\s*[\+-]?[0-9]+\.[0-9]*$")
+
+
+def _trim_zeros(texts: list[str]) -> list[str]:
+    def is_number(x: str) -> bool:
+        return _NUMBER_WITH_DECIMAL.match(x) is not None
+
+    def should_trim(values: list[str]) -> bool:
+        numbers = [x for x in values if is_number(x)]
+        return len(numbers) > 0 and all(x.endswith("0") for x in numbers)
+
+    while should_trim(texts):
+        texts = [x[:-1] if is_number(x) else x for x in texts]
+    return [x + "0" if is_number(x) and x.endswith(".") else x for x in texts]
+
+
+def _display_floats(values: list[float | None], digits: int = 6) -> list[str]:
+    """Format a float column the way pandas displays it (6 digits)."""
+
+    def fixed(v: float | None) -> str:
+        return "NaN" if v is None or v != v else f"{v: .{digits}f}"
+
+    def scientific(v: float | None) -> str:
+        return "NaN" if v is None or v != v else f"{v: .{digits}e}"
+
+    texts = _trim_zeros([fixed(v) for v in values])
+    numbers = [abs(v) for v in values if v is not None and v == v]
+    too_long = len(texts) > 0 and max(len(x) for x in texts) > digits + 6
+    has_large = any(v > 1e6 for v in numbers)
+    has_small = any(0 < v < 10 ** (-digits) for v in numbers)
+    if has_small or (too_long and has_large):
+        texts = [scientific(v) for v in values]
+    return [x.strip() for x in texts]
+
+
+def _display_cells(series: pl.Series, max_width: int = 50) -> list[str]:
+    dtype = series.dtype
+    if dtype.is_float():
+        return _display_floats(series.to_list())
+    if isinstance(dtype, pl.Duration):
+        return ["NaT" if v is None else timedelta_str(v) for v in _duration_ns(series)]
+    out = []
+    for v in series.to_list():
+        if v is None:
+            if isinstance(dtype, pl.Datetime):
+                text = "NaT"
+            elif dtype == pl.String:
+                text = "NaN"
+            else:
+                text = "None"
+        elif isinstance(v, bool):
+            text = "True" if v else "False"
+        elif isinstance(v, datetime):
+            text = v.isoformat(sep=" ")
+        else:
+            text = str(v).replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+            if len(text) > max_width:
+                text = text[: max_width - 3] + "..."
+        out.append(text)
+    return out
+
+
+def to_html(df: pl.DataFrame) -> str:
+    """Write a table as an HTML table, as ``DataFrame.to_html(index=False)`` does."""
+    lines = [
+        '<table border="1" class="dataframe">',
+        "  <thead>",
+        '    <tr style="text-align: right;">',
+    ]
+    lines += [f"      <th>{html_escape(str(c), quote=False)}</th>" for c in df.columns]
+    lines += ["    </tr>", "  </thead>", "  <tbody>"]
+    cells = [_display_cells(df[c]) for c in df.columns]
+    for row in zip(*cells):
+        lines.append("    <tr>")
+        lines += [
+            "      <td>"
+            + html_escape(v.strip(), quote=False).replace("  ", "&nbsp;&nbsp;")
+            + "</td>"
+            for v in row
+        ]
+        lines.append("    </tr>")
+    lines += ["  </tbody>", "</table>"]
+    return "\n".join(lines)
+
+
+def _markdown_cell(value: Any, dtype: Any) -> Any:
+    if value is None:
+        return math.nan if dtype.is_numeric() else None
+    if isinstance(value, timedelta):
+        return timedelta_str(
+            (value.days * 86_400 + value.seconds) * 1_000_000_000
+            + value.microseconds * 1000
+        )
+    return value
+
+
+def to_markdown(df: pl.DataFrame, index: str | None = None) -> str:
+    """Write a table as a Markdown pipe table, as ``DataFrame.to_markdown()`` does.
+
+    With ``index`` set, that column comes first under a blank heading, the
+    way pandas shows its index. Without it, no row labels are written.
+    """
+    from tabulate import tabulate
+
+    columns = [c for c in df.columns if c != index]
+    headers = list(columns)
+    data = [[_markdown_cell(v, df[c].dtype) for v in df[c].to_list()] for c in columns]
+    dtypes = [df[c].dtype for c in columns]
+    if all(d.is_numeric() for d in dtypes) and any(d.is_float() for d in dtypes):
+        # pandas hands tabulate one float array when every column is numeric
+        data = [[float(v) for v in column] for column in data]
+    elif dtypes and all(d == pl.Boolean for d in dtypes):
+        data = [[int(v) for v in column] for column in data]
+    if index is not None:
+        headers = [""] + headers
+        data = [_label_strings(df[index])] + data
+    rows = [list(row) for row in zip(*data)]
+    return tabulate(rows, headers=headers, tablefmt="pipe")

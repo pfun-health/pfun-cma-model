@@ -1,11 +1,12 @@
 import importlib
 import logging
+import re
 import sys
 from pathlib import Path
 from typing import Annotated, Any, Container, Dict, Generator, Iterable
 
 import numpy as np
-import pandas as pd
+import polars as pl
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -17,9 +18,19 @@ from scipy.optimize._optimize import OptimizeResult  # type: ignore
 
 from pfun_cma_model.engine.cma import CMASleepWakeModel
 from pfun_cma_model.engine.data_utils import (
+    _binned_mean,
+    _float_column,
+    _nargsort,
+    _ns_to_decimal_hours,
     downsample_data,
     dt_to_decimal_hours,
     format_data,
+)
+from pfun_cma_model.misc.frames import (
+    as_frame,
+    hours_to_duration_ns,
+    normalized_dict,
+    to_json,
 )
 from pfun_cma_model.misc.types import NumpyArray
 
@@ -36,10 +47,22 @@ if mod_path not in sys.path:
 __all__ = ["CMAFitResult", "fit_model", "estimate_mealtimes"]
 
 
+#: the column that labels the rows of each table (it was the pandas index),
+#: and whether that column is also written out as a column of its own
+_ROW_LABELS = {"soln": ("dt", False), "formatted_data": ("t", True)}
+
+
+def _row_labels(key: str | None, df: pl.DataFrame) -> dict:
+    index, keep = _ROW_LABELS.get(key or "", (None, False))
+    if index is None or index not in df.columns:
+        return {}
+    return {"index": index, "keep_index_column": keep}
+
+
 class CMAFitResult(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
-    soln: pd.DataFrame
-    formatted_data: pd.DataFrame
+    soln: pl.DataFrame
+    formatted_data: pl.DataFrame
     cma: Any
     popt: Annotated[np.ndarray, NumpyArray] | np.ndarray
     pcov: Annotated[np.ndarray, NumpyArray] | np.ndarray
@@ -63,8 +86,8 @@ class CMAFitResult(BaseModel):
     ):
         original_dict = self.__dict__.copy()
         for key, value in self.__dict__.items():
-            if isinstance(value, pd.DataFrame):
-                self.__dict__[key] = value.to_json()
+            if isinstance(value, pl.DataFrame):
+                self.__dict__[key] = to_json(value, **_row_labels(key, value))
             if isinstance(value, np.ndarray):
                 self.__dict__[key] = value.tolist()
             if isinstance(value, CMASleepWakeModel):
@@ -81,8 +104,8 @@ class CMAFitResult(BaseModel):
                 for k, v in value.items():
                     if isinstance(v, OptimizeResult):
                         value[k] = v.__repr__()  # handle OptimizeResult
-                    if isinstance(v, pd.DataFrame):
-                        value[k] = v.to_json()
+                    if isinstance(v, pl.DataFrame):
+                        value[k] = to_json(v)
                     if isinstance(v, np.ndarray):
                         value[k] = v.tolist()
                     if isinstance(v, CMASleepWakeModel):
@@ -129,9 +152,9 @@ class CMAFitResult(BaseModel):
         return np.diag(pcov)
 
     @field_serializer("soln", "formatted_data")
-    def serialize_dataframe(self, df: pd.DataFrame | Dict, *args) -> dict:
-        if isinstance(df, pd.DataFrame):
-            return pd.json_normalize(df.to_dict()).to_dict()
+    def serialize_dataframe(self, df: pl.DataFrame | Dict, info) -> dict:
+        if isinstance(df, pl.DataFrame):
+            return normalized_dict(df, **_row_labels(info.field_name, df))
         return df
 
     @field_serializer("popt", "pcov", "diag")
@@ -159,30 +182,86 @@ class CMAFitResult(BaseModel):
         return infodict
 
 
+_FREQ_UNITS_NS = {
+    "d": 86_400_000_000_000,
+    "day": 86_400_000_000_000,
+    "days": 86_400_000_000_000,
+    "h": 3_600_000_000_000,
+    "hr": 3_600_000_000_000,
+    "hour": 3_600_000_000_000,
+    "hours": 3_600_000_000_000,
+    "min": 60_000_000_000,
+    "minute": 60_000_000_000,
+    "minutes": 60_000_000_000,
+    "t": 60_000_000_000,
+    "s": 1_000_000_000,
+    "sec": 1_000_000_000,
+    "second": 1_000_000_000,
+    "seconds": 1_000_000_000,
+    "ms": 1_000_000,
+    "us": 1_000,
+    "ns": 1,
+}
+
+
+def _freq_to_ns(freq: str) -> int:
+    """Read a fixed frequency such as '2h', '30min' or '1.5h' as nanoseconds."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)?\s*([A-Za-z]+)\s*", str(freq))
+    unit = match.group(2) if match else ""
+    unit_ns = _FREQ_UNITS_NS.get(unit) or _FREQ_UNITS_NS.get(unit.lower())
+    if match is None or unit_ns is None:
+        raise ValueError(
+            f"Invalid frequency: {freq!r}. Use a fixed duration such as '2h' or '30min'."
+        )
+    ns = int(round(float(match.group(1) or 1) * unit_ns))
+    if ns <= 0:
+        raise ValueError(f"Invalid frequency: {freq!r}. It must be longer than zero.")
+    return ns
+
+
 def estimate_mealtimes(
     data, ycol: str = "G", tm_freq: str = "2h", n_meals: int = 4, **kwds
 ):
+    """Estimate meal times (decimal hours) from the largest rises in `ycol`.
+
+    `data` is a polars DataFrame (or anything
+    `pfun_cma_model.misc.frames.as_frame` accepts) with the time of day in
+    decimal hours in column `t`. If it has a duration column named `dt`
+    (as a model solution does), that is used as the time instead.
+    """
     if data is None or len(data) == 0:
         raise ValueError("Input data cannot be None or empty.")
     n_meals = int(n_meals)
-    df = data[["t", ycol]]
-    if not isinstance(df.index, pd.TimedeltaIndex):
-        # ! 'h' to indicate hours ('H' is deprecated)
-        df = df.assign(dt=pd.to_timedelta(df["t"], "h"))
-        df.set_index("dt", inplace=True)
-    dfres = df.resample(tm_freq).mean()
-    tM = (
-        dfres[ycol]
-        .diff()
-        .dropna()
-        .groupby(pd.Grouper(freq=tm_freq))
-        .max()
-        .sort_values()
-        .index.to_series()
-        .apply(lambda d: dt_to_decimal_hours(d))
-        .unique()[-n_meals:]
-        - 0.05
-    )
+    df = as_frame(data)
+    y = _float_column(df[ycol])
+    if "dt" in df.columns and isinstance(df["dt"].dtype, pl.Duration):
+        dt_ns = df["dt"].cast(pl.Duration("ns")).cast(pl.Int64).to_numpy()
+    else:
+        # ! 'h' to indicate hours
+        dt_ns = hours_to_duration_ns(_float_column(df["t"]))
+    if not bool((dt_ns[1:] >= dt_ns[:-1]).all()):
+        order = np.argsort(dt_ns, kind="stable")
+        y, dt_ns = y[order], dt_ns[order]
+    freq = _freq_to_ns(tm_freq)
+    #: mean of each `tm_freq` window, counted from the earliest time
+    start = int(dt_ns.min())
+    nbins = int((int(dt_ns.max()) - start) // freq) + 1
+    window_mean = _binned_mean(y, (dt_ns - start) // freq, nbins)
+    #: rise from one window to the next, over the span of windows that have one
+    rise = np.full(nbins, np.nan)
+    rise[1:] = window_mean[1:] - window_mean[:-1]
+    valid = np.flatnonzero(rise == rise)
+    if len(valid) == 0:
+        raise TypeError(
+            f"Could not estimate meal times: no two neighbouring '{tm_freq}' "
+            f"windows of '{ycol}' both hold data."
+        )
+    span = np.arange(valid[0], valid[-1] + 1)
+    #: windows ordered by their rise (largest last; windows without one go at the end)
+    ordered = span[_nargsort(rise[span])]
+    hours = _ns_to_decimal_hours(start + ordered * freq)
+    _, first_seen = np.unique(hours, return_index=True)
+    tM = hours[np.sort(first_seen)][-n_meals:] - 0.05
     tM[tM < 0.0] += 23.9999
     tM[tM > 24.0] -= 23.9999
     tM.sort()
@@ -308,7 +387,7 @@ def curve_fit(fun, xdata, ydata, p0=None, bounds=None, **kwds):
 
 
 def fit_model(
-    data: pd.DataFrame | Dict,
+    data: pl.DataFrame | Dict,
     tcol: str = "t",
     ycol: str = "G",
     tM: None | Iterable = None,
@@ -320,7 +399,7 @@ def fit_model(
 
     Arguments:
     ----------
-    - data (pd.DataFrame) : ["t", "ycol"]
+    - data (polars.DataFrame) : ["t", "ycol"]
         "t"      : 24-hour hour of day
         "<ycol>" : raw egv
     - tcol (str) : name of timestamp index column)
@@ -342,7 +421,7 @@ def fit_model(
 
     # configure curve_fit kwargs
     # set maximum number of function evaluations
-    max_nfev = data[ycol].size * 1000
+    max_nfev = data.height * 1000
     default_cf_kwds = {
         "verbose": 0,
         "ftol": 1e-18,
@@ -355,8 +434,8 @@ def fit_model(
 
     # ! Important to set xdata after 'format_data' has already been called
     # ! ...to ensure the index is of the correct size
-    xdata = data[tcol].to_numpy(dtype=float)
-    ydata = data[ycol].to_numpy(dtype=float, na_value=np.nan)
+    xdata = _float_column(data[tcol])
+    ydata = _float_column(data[ycol])
 
     if tM is None:
         tM = estimate_mealtimes(data, ycol, tm_freq=tm_freq, **kwds)

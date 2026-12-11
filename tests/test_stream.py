@@ -20,7 +20,7 @@ async def test_async_generate_parameters_exception():
 @pytest.mark.asyncio
 async def test_async_generate_parameters_success_with_params():
     with patch("httpx.AsyncClient") as mock_client_class, \
-         patch("pandas.DataFrame.to_markdown") as mock_to_markdown:
+         patch("pfun_cma_model.stream.to_markdown") as mock_to_markdown:
 
         mock_client_instance = MagicMock()
         mock_client_class.return_value = mock_client_instance
@@ -40,7 +40,7 @@ async def test_async_generate_parameters_success_with_params():
         }
         mock_stream_context.__aenter__.return_value = mock_response
 
-        # Mock to_markdown since pandas will convert the dict to df
+        # Mock to_markdown (the parameters are laid out as a table first)
         mock_to_markdown.return_value = "| Parameter | value |\n| --- | --- |\n| param1 | 1 |\n| param2 | 2 |"
 
         description = "Test scenario"

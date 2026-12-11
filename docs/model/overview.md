@@ -117,8 +117,8 @@ class CMASleepWakeModel:
     def __init__(self, config=None, **kwds):
         """Initialize with CMAModelParams or keyword arguments."""
 
-    def run(self) -> pd.DataFrame:
-        """Run the model, return solution as labeled DataFrame."""
+    def run(self) -> pl.DataFrame:
+        """Run the model, return solution as labeled polars DataFrame."""
 
     def update(self, model_params=None, inplace=True, **kwds):
         """Update parameters in-place or return a new instance."""
@@ -131,7 +131,7 @@ class CMASleepWakeModel:
     def g_instant(self) -> np.ndarray:
         """Instantaneous (summed) glucose across all meals."""
 
-    def calc_Gt(self, t=None, dt=None, n=1) -> pd.DataFrame:
+    def calc_Gt(self, t=None, dt=None, n=1) -> pl.DataFrame:
         """Calculate glucose at arbitrary future time points."""
 ```
 

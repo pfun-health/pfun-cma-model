@@ -6,11 +6,25 @@ import json
 import logging
 from io import StringIO
 from typing import AsyncGenerator
-from pandas import DataFrame
+from polars import DataFrame
 from pfun_cma_model.engine.cma import CMASleepWakeModel
 from pfun_cma_model.engine.cma_model_params import _BOUNDED_PARAM_KEYS_DEFAULTS
+from pfun_cma_model.misc.frames import to_csv, to_json, to_markdown
 
 logger = logging.getLogger(__name__)
+
+
+def _parameters_table(parameters: dict) -> DataFrame:
+    """Lay generated parameters out as a table with one row per parameter."""
+    rows = []
+    for name, value in parameters.items():
+        if isinstance(value, dict):
+            rows.append({"Parameter": name, **value})
+        elif isinstance(value, (list, tuple)):
+            rows.append({"Parameter": name, **{str(i): v for i, v in enumerate(value)}})
+        else:
+            rows.append({"Parameter": name, "0": value})
+    return DataFrame(rows, strict=False)
 
 
 async def async_generate_parameters(
@@ -32,14 +46,11 @@ async def async_generate_parameters(
                 if response.status_code == 200:
                     response_jdict = await response.json()
                     description_text = response_jdict.get("qualitative_description", "")
-                    import pandas as pd
-
                     parameters = response_jdict.get("parameters", None)
                     if parameters is not None:
-                        param_df = pd.DataFrame.from_dict(parameters, orient="index")
-                        param_df.index.name = "Parameter"
-                        param_df.reset_index(inplace=True)
-                        formatted_params_table = param_df.to_markdown(index=False)
+                        formatted_params_table = to_markdown(
+                            _parameters_table(parameters)
+                        )
                         formatted_response = (
                             "## Description:\n"
                             f"{description_text}\n\n"
@@ -84,7 +95,7 @@ async def run_at_time_func(
     logger.debug(f"(run_at_time_func) Generating time vector<{t0}, {t1}, {n}>...")
     t = model.new_tvector(t0, t1, n)
     df: DataFrame = model.calc_Gt(t=t)
-    output = df.to_json()
+    output = to_json(df, index="t")
     return output
 
 
@@ -109,16 +120,7 @@ async def stream_run_at_time_func(
     )
     t = model.new_tvector(t0, t1, n)
     df: DataFrame = model.calc_Gt(t=t)
-    txt_buffer = StringIO()
-    df.reset_index(inplace=True)
-    df.rename(
-        columns={
-            "index": "t",
-        },
-        inplace=True,
-    )
-    df.to_csv(txt_buffer, header=False, index=False, columns=["t", "Gt"])
-    txt_buffer.seek(0)
+    txt_buffer = StringIO(to_csv(df, header=False, columns=["t", "Gt"]))
     async for t_Gt_pair in read_create_async_generator(txt_buffer):
         tx, Gty = t_Gt_pair.split(",")
         yield json.dumps({"x": tx, "y": Gty}) + "\n"
@@ -157,9 +159,7 @@ async def stream_full_model_run(
     )
 
     # We will stream this line by line like the other function
-    txt_buffer = StringIO()
-    df.to_csv(txt_buffer, header=False, index=False, columns=["t", "c", "m", "a"])
-    txt_buffer.seek(0)
+    txt_buffer = StringIO(to_csv(df, header=False, columns=["t", "c", "m", "a"]))
     async for line in read_create_async_generator(txt_buffer):
         parts = line.split(",")
         # Yield a JSON object with all values

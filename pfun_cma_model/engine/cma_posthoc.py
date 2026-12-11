@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import pandas as pd
+import polars as pl
 
 from pfun_cma_model.engine.fit import CMAFitResult
 
@@ -60,39 +60,36 @@ class ChronometabolicIndex:
         pass
 
     @classmethod
-    def find_peaks_and_troughs(cls, df: pd.DataFrame, inplace=True):
+    def find_peaks_and_troughs(cls, df: pl.DataFrame, inplace=True):
         """
         Find peaks and troughs in a DataFrame.
 
         Args:
-            df (pd.DataFrame): The DataFrame to analyze.
-            inplace (bool, optional): If True, modify the DataFrame in-place. Defaults to True.
+            df (pl.DataFrame): The DataFrame to analyze.
+            inplace (bool, optional): Kept for compatibility. polars DataFrames are not modified in place, so the labeled DataFrame is always returned as a new one.
 
         Returns:
-            pd.DataFrame: The modified DataFrame with peaks and troughs labeled.
+            pl.DataFrame: The DataFrame with peaks and troughs labeled.
         """
         # compute the peaks and troughs for c, m, a, g.
-        if inplace is False:
-            df = df.copy()
         for column in cls._columns:
-            peaks = df[
-                df[column] > df[column].shift(1) & df[column] > df[column].shift(-1)
-            ]
-            troughs = df[
-                df[column] < df[column].shift(1) & df[column] < df[column].shift(-1)
-            ]
+            x = pl.col(column)
             data_agg = [
-                (f"{column}_peaks", peaks, pd.Series.idxmax),
-                (f"{column}_troughs", troughs, pd.Series.idxmin),
+                (f"{column}_peaks", (x > x.shift(1)) & (x > x.shift(-1)), "arg_max"),
+                (f"{column}_troughs", (x < x.shift(1)) & (x < x.shift(-1)), "arg_min"),
             ]
-            for label, data, oper in data_agg:
-                df[label] = data.astype(int)  # label local peaks and troughs with 1
-                global_extreme = oper(df[label])
-                df[label].iat[global_extreme] = 2  # label global extrema with 2
+            for label, is_local, oper in data_agg:
+                # label local peaks and troughs with 1
+                labels = df.select(is_local.fill_null(False).cast(pl.Int64))
+                labels = labels.to_series().to_numpy().copy()
+                global_extreme = getattr(df[column], oper)()
+                if global_extreme is not None:
+                    labels[global_extreme] = 2  # label global extrema with 2
+                df = df.with_columns(pl.Series(label, labels))
         return df
 
     @classmethod
-    def calc_cmi(cls, df: pd.DataFrame):
+    def calc_cmi(cls, df: pl.DataFrame):
         pass
 
 
