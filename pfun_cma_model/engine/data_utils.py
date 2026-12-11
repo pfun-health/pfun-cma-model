@@ -108,8 +108,8 @@ _NOT_DATES = frozenset("aAmMpPtT")
 _FOUR_DIGITS = re.compile(r"(?<!\d)\d{4}(?!\d)")
 _UTC_BEFORE_OFFSET = re.compile(r"\b(?:UTC|GMT)(?=[+-]\d)")
 _GMT_WORD = re.compile(r"\bGMT\b")
-_CLOCK_ONLY = re.compile(r"\s*(?:[01]?\d|2[0-3]):[0-5]\d")
-_DAY_FIRST = re.compile(r"\s*(\d{1,2})([-/.])(\d{1,2})\2\d{4}(?!\d)")
+_CLOCK_ONLY = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d")  # matched after lstrip()
+_DAY_FIRST = re.compile(r"(\d{1,2})([-/.])(\d{1,2})\2\d{4}(?!\d)")  # matched after lstrip()
 
 
 def _named_zone(name: Optional[str], offset: Optional[int]) -> Optional[timezone]:
@@ -154,7 +154,7 @@ def _parse_free(text: str, dayfirst: bool = False) -> Optional[tuple[datetime, i
         #: and a bare "GMT" as a word, not a zone
         words = _GMT_WORD.sub("", _UTC_BEFORE_OFFSET.sub("", words))
     default = datetime(1, 1, 1)
-    if _CLOCK_ONLY.match(words):
+    if _CLOCK_ONLY.match(words.lstrip()):
         default = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     try:
         stamp = dateutil_parser.parse(
@@ -178,7 +178,7 @@ def _free_reader(texts: Iterable[Any]) -> Any:
     ("13/01/2024"), as it did for pandas.
     """
     first = next((v for v in texts if isinstance(v, str) and v not in _NAT_TEXT), "")
-    found = _DAY_FIRST.match(first)
+    found = _DAY_FIRST.match(first.lstrip())
     dayfirst = found is not None and int(found[1]) > 12 >= int(found[3])
     if not dayfirst:
         return _parse_free
