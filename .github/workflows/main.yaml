@@ -34,6 +34,23 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
+        with:
+          # Fork PRs can restore this public repo's caches; keep the private engine out.
+          enable-cache: false
+
+      # pfun-cma-engine-c is a private repo, which the default GITHUB_TOKEN can't
+      # read. Secrets are not available to pull requests from forks.
+      - name: Authenticate to pfun-cma-engine-c
+        env:
+          TOKEN: ${{ secrets.ENGINE_READ_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::ENGINE_READ_TOKEN is not available; installing pfun-cma-engine-c will fail."
+            exit 0
+          fi
+          git config --global \
+            url."https://x-access-token:${TOKEN}@github.com/pfun-health/pfun-cma-engine-c".insteadOf \
+            "https://github.com/pfun-health/pfun-cma-engine-c"
 
       - name: Run Tests
         run: |
