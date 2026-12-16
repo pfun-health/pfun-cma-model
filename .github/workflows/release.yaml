@@ -26,10 +26,10 @@ jobs:
       # read. Secrets are not available to pull requests from forks.
       - name: Authenticate to pfun-cma-engine-c
         env:
-          TOKEN: ${{ secrets.ENGINE_READ_TOKEN }}
+          TOKEN: ${{ secrets.PFUN_CMA_ENGINE_READ_TOKEN }}
         run: |
           if [ -z "$TOKEN" ]; then
-            echo "::warning::ENGINE_READ_TOKEN is not available; installing pfun-cma-engine-c will fail."
+            echo "::warning::PFUN_CMA_ENGINE_READ_TOKEN is not available; installing pfun-cma-engine-c will fail."
             exit 0
           fi
           git config --global \
@@ -66,10 +66,10 @@ jobs:
       # read. Secrets are not available to pull requests from forks.
       - name: Authenticate to pfun-cma-engine-c
         env:
-          TOKEN: ${{ secrets.ENGINE_READ_TOKEN }}
+          TOKEN: ${{ secrets.PFUN_CMA_ENGINE_READ_TOKEN }}
         run: |
           if [ -z "$TOKEN" ]; then
-            echo "::warning::ENGINE_READ_TOKEN is not available; installing pfun-cma-engine-c will fail."
+            echo "::warning::PFUN_CMA_ENGINE_READ_TOKEN is not available; installing pfun-cma-engine-c will fail."
             exit 0
           fi
           git config --global \
