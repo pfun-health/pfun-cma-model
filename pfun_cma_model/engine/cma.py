@@ -28,21 +28,26 @@ from numpy import (
     bool_,
     broadcast_to,
     cos,
+    int64,
+    isnan,
     linspace,
     logical_and,
     logical_or,
     mod,
+    nanargmin,
     nansum,
     ndarray,
     pi,
     power,
+    zeros,
 )
 from numpy.random import default_rng
-from pandas import DataFrame, Series, json_normalize, to_timedelta
+from polars import Boolean, DataFrame, Duration, Float64, Series
 
 from pfun_cma_model.engine.bounds import Bounds
 from pfun_cma_model.engine.calc import E, Light, exp, vectorized_G, meal_distr
 from pfun_cma_model.engine.cma_model_params import CMABoundedParams, CMAModelParams
+from pfun_cma_model.misc.frames import hours_to_duration_ns, normalized_dict, to_json
 from pfun_cma_model.misc.types import NumpyArray
 
 #: pfun imports (relative)
@@ -149,9 +154,9 @@ class CMASleepWakeModel:
             if isinstance(value, ndarray):
                 out[key] = value.tolist()
             elif isinstance(value, DataFrame):
-                out[key] = json_normalize(value.to_dict()).to_dict()  # type: ignore
+                out[key] = normalized_dict(value)
             elif isinstance(value, Series):
-                out[key] = value.tolist()
+                out[key] = value.to_list()
             elif isinstance(value, Bounds):
                 out[key] = value.json()
             elif hasattr(value, "__json__"):
@@ -166,7 +171,7 @@ class CMASleepWakeModel:
             elif isinstance(value, (dict)):
                 for k, v in value.items():
                     if isinstance(v, DataFrame):
-                        value[k] = v.to_json()
+                        value[k] = to_json(v)
                     elif isinstance(v, ndarray):
                         value[k] = v.tolist()
             try:
@@ -581,7 +586,7 @@ class CMASleepWakeModel:
             n (int): Number of time steps (only used if `t` is None). Defaults to 1.
 
         Returns:
-            DataFrame: A DataFrame containing Gt values for each column index, with time values as the index.
+            DataFrame: A polars DataFrame with the time values in column `t`, the Gt values of each meal in `Gt0`, `Gt1`, ..., and their total in `Gt`.
         """
         if isinstance(t, (float, int)):
             t = array([t], dtype=float)
@@ -603,13 +608,12 @@ class CMASleepWakeModel:
             self.I_E[-1],
             self.params,
         )
-        df_gt = DataFrame(
-            {"Gt{}".format(i): Gt[i] for i in range(Gt.shape[0])}, index=t
-        )  # type: ignore
-        df_gt["Gt"] = nansum(Gt, axis=0) + self.B * (
+        data = {"t": asarray(t, dtype=float)}
+        data.update({"Gt{}".format(i): Gt[i] for i in range(Gt.shape[0])})
+        data["Gt"] = nansum(Gt, axis=0) + self.B * (
             1.0 + meal_distr(self.Cm, t, self.toff)
         )
-        return df_gt
+        return _float_frame(data)
 
     def update_Gt(self, t=None, dt=None, n=1, keep_tvec_size=True):
         """
@@ -626,7 +630,7 @@ class CMASleepWakeModel:
 
         """
         df_gt = self.calc_Gt(t=t, dt=dt, n=n)
-        self.t = append(self.t, df_gt.index.to_numpy(dtype=float))
+        self.t = append(self.t, df_gt["t"].to_numpy().astype(float))
         if keep_tvec_size is True:
             self.t = self.t[n:]
         return df_gt
@@ -750,10 +754,9 @@ class CMASleepWakeModel:
         return self.run()
 
     @property
-    def dt(self):
-        #: TimedeltaIndex (in hours)
-        # use 'h' to avoid deprecation warning
-        return to_timedelta(self.t, unit="h")
+    def dt(self) -> Series:
+        #: the time vector as durations (a polars Series named "dt")
+        return Series("dt", hours_to_duration_ns(self.t), dtype=Duration("ns"))
 
     @property
     def pvec(self):
@@ -761,19 +764,42 @@ class CMASleepWakeModel:
         return array([self.params[k] for k in self.param_keys])
 
     def run(self) -> DataFrame:
-        """run the model, return the solution as a labeled DataFrame.
+        """run the model, return the solution as a labeled polars DataFrame.
+
+        The first column, `dt`, is the time vector as durations (it was the
+        index of the pandas DataFrame this method used to return). The time
+        vector in decimal hours is in column `t`.
 
         Examples:
         ---------
             >>> cma = CMASleepWakeModel(N=4)
-            >>> df = cma.run()
-            >>> print(tabulate.tabulate(df, floatfmt='.3f', headers=df.columns))
-                     t      c      m      a    I_S    I_E    g_0    g_1    g_2      G
-            --  ------  -----  -----  -----  -----  -----  -----  -----  -----  -----
-             0   0.000  0.083  0.854  0.251  0.153  0.038  0.000  0.000  0.000  0.000
-             1   8.000  0.962  0.003  0.517  0.776  0.401  0.574  0.000  0.000  0.574
-             2  16.000  0.597  0.000  0.565  0.863  0.488  0.000  0.004  0.000  0.005
-             3  24.000  0.020  0.854  0.250  0.167  0.042  0.000  0.000  0.002  0.002
+            >>> df = cma.run().drop("dt", "is_meal")
+            >>> print(tabulate.tabulate(df.rows(), floatfmt='.3f', headers=df.columns))
+                 t      c      m      a    I_S    I_E      L    g_0    g_1    g_2      G
+            ------  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----
+             0.000  0.083  0.854  0.251  0.153  0.038  0.000  0.000  0.000  0.000  0.100
+             8.000  0.962  0.003  0.517  0.776  0.401  0.841  0.574  0.000  0.000  0.674
+            16.000  0.597  0.000  0.565  0.863  0.488  0.841  0.000  0.004  0.000  0.105
+            24.000  0.020  0.854  0.250  0.167  0.042  0.000  0.000  0.000  0.002  0.102
+        """
+        return self._solution_frame(self._run_columns())
+
+    @staticmethod
+    def _solution_frame(columns: Dict[str, ndarray]) -> DataFrame:
+        """Build the solution DataFrame from the arrays of `_run_columns`."""
+        dt_ns = columns["dt"]
+        is_meal = columns["is_meal"]
+        data = {k: v for k, v in columns.items() if k not in ("dt", "is_meal")}
+        return _float_frame(data).select(
+            Series("dt", dt_ns, dtype=Duration("ns")),
+            *data.keys(),
+            Series("is_meal", is_meal, dtype=Boolean),
+        )
+
+    def _run_columns(self) -> Dict[str, ndarray]:
+        """run the model, return the solution as a dict of NumPy arrays.
+
+        `dt` holds whole nanoseconds; every other column but `is_meal` holds floats.
         """
         #: init list of "standard" columns
         columns = list(self.columns)
@@ -787,21 +813,32 @@ class CMASleepWakeModel:
         gi_cols = [f"g_{j}" for j in range(g.shape[0])]
         columns = columns + gi_cols
         values = values + [g[i, :] for i in range(g.shape[0])]
-        data = {k: v for k, v in zip(columns, values)}
-        df = DataFrame(data, columns=columns, index=self.dt)
+        nrows = len(asarray(self.t))
+        data = {
+            k: broadcast_to(asarray(v, dtype=float), (nrows,))
+            for k, v in zip(columns, values)
+        }
+        dt_ns = hours_to_duration_ns(self.t)
         #: record instantaneous glucose
-        df["G"] = self.g_instant
+        data["G"] = broadcast_to(asarray(self.g_instant, dtype=float), (nrows,))
         #: record estimated meal times
-        ismeal = []
+        is_meal = zeros(nrows, dtype=bool)
         for tm in self.tM:
-            time_since_meal = (df["t"] - tm).abs()
+            time_since_meal = np_abs(data["t"] - tm)
             if len(time_since_meal) == 0:
                 continue
-            ismeal.append(time_since_meal.idxmin())
-        df["is_meal"] = False
-        if len(ismeal) > 0:
-            df.loc[ismeal, "is_meal"] = True
-        return df
+            if isnan(time_since_meal).all():
+                raise ValueError("Encountered all NA values")
+            #: every sample taken at the nearest time is marked
+            is_meal |= dt_ns == dt_ns[nanargmin(time_since_meal)]
+        return {"dt": dt_ns, **data, "is_meal": is_meal}
+
+
+def _float_frame(data: Dict[str, Any]) -> DataFrame:
+    """A polars DataFrame of float columns (NaN is kept as NaN, not null)."""
+    return DataFrame(
+        [Series(k, asarray(v, dtype=float), dtype=Float64) for k, v in data.items()]
+    )
 
 
 def round_to_nearest_integer(number):
@@ -863,7 +900,7 @@ class CMAUtils:
         Returns:
             tuple: The meal times as strings or integers.
         Examples:
-            >>> df = DataFrame({'t': [0, 8, 16, 24], 'is_meal': [True, True, True, False]})
+            >>> df = polars.DataFrame({'t': [0, 8, 16, 24], 'is_meal': [True, True, True, False]})
             >>> CMAUtils.label_meals(df)
             ('12AM', '8AM', '4PM')
             >>> CMAUtils.label_meals(df, as_str=True)
@@ -872,10 +909,10 @@ class CMAUtils:
             (0, 8, 16)
         """
         #: get the meal times
-        mealtimes = df.loc[df["is_meal"], "t"]
+        mealtimes = df.filter(df["is_meal"])["t"].to_list()
         if rounded is not None:
-            mealtimes = mealtimes.apply(rounded)
-        tM = mealtimes.to_numpy(dtype=float).tolist()
+            mealtimes = [rounded(tm) for tm in mealtimes]
+        tM = [float(tm) for tm in mealtimes]
         if as_str:
             tM = CMAUtils.get_hour_of_day(tM)
         if not isinstance(tM, tuple):

@@ -5,8 +5,9 @@ import json
 import os
 from pathlib import Path
 import click
-import pandas as pd
+import polars as pl
 from pfun_common.settings import get_settings
+from pfun_cma_model.misc.frames import read_csv
 from pfun_cma_model.misc.pathdefs import PFunDataPaths
 
 
@@ -148,7 +149,7 @@ def fit_model(ctx, input_fpath, output_dir, output_ftype, n, plot, opts, model_c
     if output_dir is None:
         output_dir = ctx.obj["output_dir"]
     # read the input dataset
-    data = pd.read_csv(input_fpath)
+    data = read_csv(input_fpath)
     # fit the model
     from pfun_cma_model.engine.fit import fit_model as call_fit_model
 
@@ -176,7 +177,7 @@ def fit_model(ctx, input_fpath, output_dir, output_ftype, n, plot, opts, model_c
         from pfun_cma_model.engine.cma_plot import CMAPlotSolnConfig, CMAPlotDataConfig
 
         click.secho("Formatted data (from fit_result):", bold=True)
-        click.secho(fit_result.formatted_data.head().to_string())
+        click.secho(str(fit_result.formatted_data.head()))
         fig, _ = CMAPlotDataConfig().plot(
             df=fit_result.formatted_data,
             plot_cols=[
@@ -234,8 +235,8 @@ def generate_scenario(ctx, query):
     # Save result to database.
     # # # ####################
 
-    df_result = pd.DataFrame([response], index=[0])
-    df_result.to_parquet(os.path.join(ctx.obj["output_dir"], "cma_recs.parquet"))
+    df_result = pl.DataFrame([response], strict=False)
+    df_result.write_parquet(os.path.join(ctx.obj["output_dir"], "cma_recs.parquet"))
     # save the generated params, recommendations to the results duckdb database
     from pfun_cma_model.db import save2duckdb
 
@@ -296,7 +297,7 @@ def run_param_grid(ctx, n, m, params):
     pfun_grid.run()  # perform the operation in-place
 
     # get the grid results as a dataframe
-    df_grid: pd.DataFrame = pfun_grid.collection  # type: ignore
+    df_grid: pl.DataFrame = pfun_grid.collection  # type: ignore
 
     # save to duckdb database
     from pfun_cma_model.db import save2duckdb
@@ -308,7 +309,7 @@ def run_param_grid(ctx, n, m, params):
 
     # save to parquet
     parquet_fpath = Path(ctx.obj["output_dir"]).joinpath(f"param_grid_{n:02d}x{m:02d}.parquet")
-    df_grid.to_parquet(str(parquet_fpath))
+    df_grid.write_parquet(str(parquet_fpath))
     click.secho("...done (saved to '').", fg="green", bold=True)
 
 

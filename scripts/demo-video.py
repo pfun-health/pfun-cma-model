@@ -69,7 +69,7 @@ def create_duckdb_table_from_generator():
     # Insert data in batches for performance
     batch_size = 100
     rows = []
-    for idx, (_, row) in enumerate(df.iterrows()):
+    for idx, row in enumerate(df.iter_rows(named=True)):
         rows.append(
             (
                 idx,
@@ -171,11 +171,11 @@ def create_parameter_grid(conn, n_points=1024):
         df = cma.run()
 
         # Pack arrays as binary
-        t_bytes = df["t"].values.astype(np.float64).tobytes()
-        c_bytes = df["c"].values.astype(np.float64).tobytes()
-        m_bytes = df["m"].values.astype(np.float64).tobytes()
-        a_bytes = df["a"].values.astype(np.float64).tobytes()
-        G_bytes = df["G"].values.astype(np.float64).tobytes()
+        t_bytes = df["t"].to_numpy().astype(np.float64).tobytes()
+        c_bytes = df["c"].to_numpy().astype(np.float64).tobytes()
+        m_bytes = df["m"].to_numpy().astype(np.float64).tobytes()
+        a_bytes = df["a"].to_numpy().astype(np.float64).tobytes()
+        G_bytes = df["G"].to_numpy().astype(np.float64).tobytes()
 
         results.append((i, B, Cm, taug, taup, t_bytes, c_bytes, m_bytes, a_bytes, G_bytes))
 
@@ -286,11 +286,11 @@ def terminal_3d_waveform(n_points):
         height = 25
 
         # Get subset of data for this frame
-        t = df["t"].values
-        c = df["c"].values
-        m = df["m"].values
-        a = df["a"].values
-        G = df["G"].values
+        t = df["t"].to_numpy()
+        c = df["c"].to_numpy()
+        m = df["m"].to_numpy()
+        a = df["a"].to_numpy()
+        G = df["G"].to_numpy()
 
         # Rotate phase for animation
         phase_shift = (frame / n_frames) * 2 * np.pi
@@ -396,10 +396,10 @@ def benchmark_duckdb_vs_numpy():
     # Convert to numpy for comparison
     print("\nConverting to NumPy arrays...")
     start = time.time()
-    G_np = df["G"].values
-    c_np = df["c"].values
-    m_np = df["m"].values
-    a_np = df["a"].values
+    G_np = df["G"].to_numpy()
+    c_np = df["c"].to_numpy()
+    m_np = df["m"].to_numpy()
+    a_np = df["a"].to_numpy()
     numpy_convert_time = time.time() - start
     print(f"NumPy conversion: {numpy_convert_time*1000:.2f} ms")
 
@@ -432,8 +432,8 @@ def benchmark_duckdb_vs_numpy():
     # Test with NumPy operations on larger dataset
     start = time.time()
     for _ in range(10):
-        _ = np.mean(large_df["G"].values)
-        _ = np.std(large_df["G"].values)
+        _ = np.mean(large_df["G"].to_numpy())
+        _ = np.std(large_df["G"].to_numpy())
     elapsed = (time.time() - start) / 10
     print(f"  NumPy (10K pts):  {elapsed*1000:.2f} ms")
 

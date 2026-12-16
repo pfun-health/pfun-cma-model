@@ -26,6 +26,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from pfun_cma_model import __version__ as pfun_cma_model_pkg_version
 from pfun_cma_model.engine.cma import CMASleepWakeModel
+from pfun_cma_model.misc.frames import as_frame, to_json
 from pfun_cma_model.engine.cma_model_params import (
     CMAModelParams,
 )
@@ -374,7 +375,7 @@ async def run_model(
     if config is not None:
         model.update(config)
     df = model.run()
-    output = df.to_json()
+    output = to_json(df, index="dt")
     response = Response(
         content=output,
         status_code=200,
@@ -517,8 +518,6 @@ async def fit_model_to_data(
     data: dict | str,
     config: Optional[CMAModelParams | str] = None,
 ):
-    from pandas import DataFrame
-
     from pfun_cma_model.data import read_sample_data
     from pfun_cma_model.engine.fit import fit_model as cma_fit_model
 
@@ -536,7 +535,7 @@ async def fit_model_to_data(
         # @note: config -> CMAModelParams object
         cma_config: CMAModelParams = CMAModelParams(**config_dict)  # type: ignore
     try:
-        df = DataFrame(data)
+        df = as_frame(data)
         fit_result = cma_fit_model(df, **cma_config.model_dump())  # type: ignore
         logger.debug("Model fitted successfully.")
         logger.debug("Fit result: %s", fit_result)

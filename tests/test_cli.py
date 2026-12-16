@@ -27,7 +27,8 @@ import tempfile
 from unittest.mock import patch, MagicMock, mock_open
 from click.testing import CliRunner
 import click
-import pandas as pd
+from datetime import datetime, timedelta
+import polars as pl
 from pfun_cma_model.cli import (
     cli,
     launch,
@@ -50,9 +51,9 @@ def runner():
 @pytest.fixture
 def sample_data_df():
     """Provides sample data as a DataFrame."""
-    return pd.DataFrame(
+    return pl.DataFrame(
         {
-            "t": pd.date_range("2025-01-01", periods=100, freq="15min"),
+            "t": [datetime(2025, 1, 1) + timedelta(minutes=15 * i) for i in range(100)],
             "G": [100 + i * 0.5 for i in range(100)],
             "C": [10 + i * 0.1 for i in range(100)],
         }
@@ -168,7 +169,7 @@ class TestGenerateScenarioCommand:
             return_value=mock_response,
         ):
             with patch("pfun_cma_model.cli.asyncio.run", return_value=mock_response):
-                with patch("duckdb.connect"), patch("pandas.DataFrame.to_parquet"):
+                with patch("duckdb.connect"), patch("polars.DataFrame.write_parquet"):
                     result = runner.invoke(cli, ["generate-scenario"])
                     # Should output JSON
                     assert result.exit_code == 0
@@ -186,7 +187,7 @@ class TestGenerateScenarioCommand:
             return_value=mock_response,
         ):
             with patch("pfun_cma_model.cli.asyncio.run", return_value=mock_response):
-                with patch("duckdb.connect"), patch("pandas.DataFrame.to_parquet"):
+                with patch("duckdb.connect"), patch("polars.DataFrame.write_parquet"):
                     result = runner.invoke(
                         cli, ["generate-scenario", "--query", custom_query]
                     )
@@ -204,7 +205,7 @@ class TestGenerateScenarioCommand:
             return_value=mock_response,
         ):
             with patch("pfun_cma_model.cli.asyncio.run", return_value=mock_response):
-                with patch("duckdb.connect"), patch("pandas.DataFrame.to_parquet"):
+                with patch("duckdb.connect"), patch("polars.DataFrame.write_parquet"):
                     result = runner.invoke(cli, ["generate-scenario"])
                     # Should produce JSON output
                     assert result.exit_code == 0
@@ -226,11 +227,11 @@ class TestFitModelCommand:
         """Test fit_model with default input data."""
         mock_fit_result = MagicMock()
         mock_fit_result.model_dump_json.return_value = "{}"
-        mock_fit_result.formatted_data = pd.DataFrame()
+        mock_fit_result.formatted_data = pl.DataFrame()
 
         with patch("pfun_cma_model.engine.fit.fit_model", return_value=mock_fit_result):
-            with patch("pfun_cma_model.cli.pd.read_csv") as mock_read:
-                mock_read.return_value = pd.DataFrame({"glucose": [100, 110]})
+            with patch("pfun_cma_model.cli.read_csv") as mock_read:
+                mock_read.return_value = pl.DataFrame({"glucose": [100, 110]})
                 result = runner.invoke(cli, ["fit-model", "--output-dir", temp_output_dir], input="{}")
                 assert result.exit_code == 0
                 assert "fit_result.json" in result.output
@@ -238,7 +239,7 @@ class TestFitModelCommand:
     def test_fit_model_with_custom_input(self, runner, sample_data_df, temp_output_dir):
         """Test fit_model with custom input file."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as f:
-            sample_data_df.to_csv(f, index=False)
+            f.write(sample_data_df.write_csv())
             input_file = f.name
 
         try:
@@ -269,11 +270,11 @@ class TestFitModelCommand:
         """Test fit_model with custom N parameter."""
         mock_fit_result = MagicMock()
         mock_fit_result.model_dump_json.return_value = "{}"
-        mock_fit_result.formatted_data = pd.DataFrame()
+        mock_fit_result.formatted_data = pl.DataFrame()
 
         with patch("pfun_cma_model.engine.fit.fit_model") as mock_fit:
-            with patch("pfun_cma_model.cli.pd.read_csv") as mock_read:
-                mock_read.return_value = pd.DataFrame()
+            with patch("pfun_cma_model.cli.read_csv") as mock_read:
+                mock_read.return_value = pl.DataFrame()
                 result = runner.invoke(
                     cli,
                     ["fit-model", "--N", "500", "--output-dir", temp_output_dir],
@@ -290,11 +291,11 @@ class TestFitModelCommand:
         mock_fit_result.formatted_data = sample_data_df
 
         with patch("pfun_cma_model.engine.fit.fit_model", return_value=mock_fit_result):
-            with patch("pfun_cma_model.cli.pd.read_csv") as mock_read:
+            with patch("pfun_cma_model.cli.read_csv") as mock_read:
                 with patch(
                     "pfun_cma_model.engine.cma_plot.CMAPlotSolnConfig"
                 ) as mock_plot:
-                    mock_read.return_value = pd.DataFrame()
+                    mock_read.return_value = pl.DataFrame()
                     mock_fig = MagicMock()
                     mock_plot.return_value.plot.return_value = (mock_fig, None)
 
@@ -311,11 +312,11 @@ class TestFitModelCommand:
         """Test fit_model with custom curve fit options."""
         mock_fit_result = MagicMock()
         mock_fit_result.model_dump_json.return_value = "{}"
-        mock_fit_result.formatted_data = pd.DataFrame()
+        mock_fit_result.formatted_data = pl.DataFrame()
 
         with patch("pfun_cma_model.engine.fit.fit_model", return_value=mock_fit_result):
-            with patch("pfun_cma_model.cli.pd.read_csv") as mock_read:
-                mock_read.return_value = pd.DataFrame()
+            with patch("pfun_cma_model.cli.read_csv") as mock_read:
+                mock_read.return_value = pl.DataFrame()
                 result = runner.invoke(
                     cli,
                     [
@@ -335,11 +336,11 @@ class TestFitModelCommand:
         config = '{"param1": "value1"}'
         mock_fit_result = MagicMock()
         mock_fit_result.model_dump_json.return_value = "{}"
-        mock_fit_result.formatted_data = pd.DataFrame()
+        mock_fit_result.formatted_data = pl.DataFrame()
 
         with patch("pfun_cma_model.engine.fit.fit_model", return_value=mock_fit_result):
-            with patch("pfun_cma_model.cli.pd.read_csv") as mock_read:
-                mock_read.return_value = pd.DataFrame()
+            with patch("pfun_cma_model.cli.read_csv") as mock_read:
+                mock_read.return_value = pl.DataFrame()
                 result = runner.invoke(
                     cli,
                     [
@@ -359,7 +360,7 @@ class TestFitModelCommand:
             with tempfile.NamedTemporaryFile(
                 mode="w", suffix=".csv", delete=False
             ) as f:
-                sample_data_df.to_csv(f, index=False)
+                f.write(sample_data_df.write_csv())
                 input_file = f.name
 
             try:

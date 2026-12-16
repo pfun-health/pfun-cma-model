@@ -19,6 +19,28 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
 
+      # pfun-cma-engine-c (the `cext` extra) is a private repository. With a
+      # read-only token stored as the PFUN_CMA_ENGINE_READ_TOKEN secret, git
+      # (and so uv) can fetch it; without the secret this step does nothing.
+      - name: Let uv read the private pfun-cma-engine-c repository
+        env:
+          ENGINE_TOKEN: ${{ secrets.PFUN_CMA_ENGINE_READ_TOKEN }}
+        run: |
+          # a secret pasted with a trailing newline or spaces would not authenticate
+          ENGINE_TOKEN="$(printf '%s' "$ENGINE_TOKEN" | tr -d '[:space:]')"
+          if [ -n "$ENGINE_TOKEN" ]; then
+            # says whether the token can read the repository, without printing it:
+            # 200 = it can, 401 = GitHub does not accept the token,
+            # 403 or 404 = the token cannot see pfun-cma-engine-c
+            status=$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${ENGINE_TOKEN}" \
+              https://api.github.com/repos/pfun-health/pfun-cma-engine-c)
+            echo "PFUN_CMA_ENGINE_READ_TOKEN check: HTTP ${status}"
+            git config --global \
+              url."https://x-access-token:${ENGINE_TOKEN}@github.com/pfun-health/pfun-cma-engine-c".insteadOf \
+              "https://github.com/pfun-health/pfun-cma-engine-c"
+          fi
+
       - name: Run Tests
         run: |
           ./scripts/uv-full-sync.sh && \
@@ -41,6 +63,28 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
+
+      # pfun-cma-engine-c (the `cext` extra) is a private repository. With a
+      # read-only token stored as the PFUN_CMA_ENGINE_READ_TOKEN secret, git
+      # (and so uv) can fetch it; without the secret this step does nothing.
+      - name: Let uv read the private pfun-cma-engine-c repository
+        env:
+          ENGINE_TOKEN: ${{ secrets.PFUN_CMA_ENGINE_READ_TOKEN }}
+        run: |
+          # a secret pasted with a trailing newline or spaces would not authenticate
+          ENGINE_TOKEN="$(printf '%s' "$ENGINE_TOKEN" | tr -d '[:space:]')"
+          if [ -n "$ENGINE_TOKEN" ]; then
+            # says whether the token can read the repository, without printing it:
+            # 200 = it can, 401 = GitHub does not accept the token,
+            # 403 or 404 = the token cannot see pfun-cma-engine-c
+            status=$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${ENGINE_TOKEN}" \
+              https://api.github.com/repos/pfun-health/pfun-cma-engine-c)
+            echo "PFUN_CMA_ENGINE_READ_TOKEN check: HTTP ${status}"
+            git config --global \
+              url."https://x-access-token:${ENGINE_TOKEN}@github.com/pfun-health/pfun-cma-engine-c".insteadOf \
+              "https://github.com/pfun-health/pfun-cma-engine-c"
+          fi
 
       - name: Install dependencies
         run: uv sync --all-extras --group dev --link-mode copy

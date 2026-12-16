@@ -5,11 +5,12 @@ import logging
 from io import BytesIO, StringIO
 from typing import Literal
 
-import pandas as pd
+import polars as pl
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from starlette.responses import StreamingResponse
 
 from pfun_cma_model.data import read_sample_data
+from pfun_cma_model.misc.frames import as_frame, to_csv, to_html, to_json
 
 router = APIRouter()
 
@@ -44,15 +45,15 @@ def _parse_nrows(nrows: int) -> tuple[int, bool]:
 
 
 def parse_data_parameters(
-        data: pd.DataFrame | None, pct0: float, nrows: int
-) -> pd.DataFrame | pd.Series:
+        data: pl.DataFrame | None, pct0: float, nrows: int
+) -> pl.DataFrame:
     """Parse and limit the dataset based on pct0, nrows and nrows_given."""
     # If no data provided, read the default sample dataset
     if data is None:
         data = read_sample_data(convert2json=False)  # type: ignore
 
-    # ensure pd.DataFrame
-    dataset = pd.DataFrame(data)
+    # ensure pl.DataFrame
+    dataset = as_frame(data)
     logging.debug("Sample dataset loaded with %d rows.", len(dataset))
 
     # Calculate row0 from pct0
@@ -71,10 +72,10 @@ def parse_data_parameters(
     # Limit the dataset based on nrows and nrows_given
     if not nrows_given:
         # no nrows limit, return from row0 to end
-        return dataset.iloc[row0:, :]  # type: ignore
+        return dataset.slice(row0)
     # limit the dataset to the specified number of rows, with wrapping
     indices = [(row0 + i) % num_rows_total for i in range(nrows)]
-    return dataset.iloc[indices]  # type: ignore
+    return dataset[indices]
 
 
 @router.get("/sample/download")
@@ -96,17 +97,17 @@ def get_sample_dataset(
     # Prepare the response based on media_type
     if media_type == "json":
         return Response(
-            content=dataset.to_json(orient="records"),
+            content=to_json(dataset, orient="records"),
             media_type="application/json",
         )
     elif media_type == "text":
         return Response(
-            content=dataset.to_csv(index=False),
+            content=to_csv(dataset),
             media_type="text/csv",
         )
     elif media_type == "html":
         return Response(
-            content=dataset.to_html(index=False),
+            content=to_html(dataset),
             media_type="text/html",
         )
     elif media_type == "octet-stream":
@@ -135,31 +136,27 @@ async def stream_sample_dataset(
 
     # Prepare the response based on media_type
     if media_type == "json":
-        stream = StringIO(dataset.to_json(orient="records"))
+        stream = StringIO(to_json(dataset, orient="records"))
         return StreamingResponse(
             content=stream,
             media_type="application/json",
         )
     elif media_type == "text":
-        stream = StringIO(dataset.to_csv(index=False))
+        stream = StringIO(to_csv(dataset))
         return StreamingResponse(
             content=stream,
             media_type="text/csv",
         )
     elif media_type == "html":
-        stream = StringIO(dataset.to_html(index=False))
+        stream = StringIO(to_html(dataset))
         return StreamingResponse(
             content=stream,
             media_type="text/html",
         )
     elif media_type == "octet-stream":
         logging.debug("streaming response with media_type=%s", media_type)
-        buffer = BytesIO()
         # the client expects the extra index to be removed, header should be gone also
-        dataset.to_csv(
-            buffer, index=False, header=False
-        )
-        buffer.seek(0)
+        buffer = BytesIO(to_csv(dataset, header=False).encode("utf-8"))
         return StreamingResponse(
             content=buffer,
             media_type="application/octet-stream",

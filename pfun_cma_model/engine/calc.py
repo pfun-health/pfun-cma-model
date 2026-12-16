@@ -19,7 +19,7 @@ from numpy import (
     nanmin,
     nanmax,
 )
-from pandas import Series
+from polars import Float64, Series
 from pydantic import BaseModel
 from pfun_cma_model.engine.cma_model_params import CMAModelParams
 
@@ -74,7 +74,7 @@ def _normalize(x, a, b):
 def normalize(x, a: float = 0.0, b: float = 1.0):
     """normalize a flat 1-d ndarray[float] between a and b"""
     if isinstance(x, Series):
-        x = x.to_numpy(dtype=float, na_value=nan)
+        x = x.cast(Float64).to_numpy()
     assert x.ndim < 2
     x = array(x, dtype=float).flatten()
     return _normalize(x, a, b)

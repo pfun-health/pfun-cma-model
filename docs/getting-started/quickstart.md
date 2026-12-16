@@ -16,23 +16,23 @@ from pfun_cma_model import CMASleepWakeModel
 # Create a model with default parameters
 cma = CMASleepWakeModel(N=288)  # 288 points = 5-min resolution
 
-# Run the model and get results as a DataFrame
+# Run the model and get results as a polars DataFrame
 df = cma.run()
 print(df.head())
 ```
 
-Output columns include: `t` (time), `c` (cortisol), `m` (melatonin), `a` (adiponectin), `I_S` (insulin sensitivity), `I_E` (insulin effect), `L` (light), and per-meal glucose components `g_0`, `g_1`, `g_2`, plus total glucose `G`.
+Output columns include: `dt` (elapsed time as a duration), `t` (time in decimal hours), `c` (cortisol), `m` (melatonin), `a` (adiponectin), `I_S` (insulin sensitivity), `I_E` (insulin effect), `L` (light), and per-meal glucose components `g_0`, `g_1`, `g_2`, plus total glucose `G`.
 
 ## 2. Fit the model to data
 
 Fit the CMA model to CGM (continuous glucose monitor) data:
 
 ```python
-import pandas as pd
+import polars as pl
 from pfun_cma_model import fit_model
 
 # Load your CGM data (must have columns: 't' and 'G')
-data = pd.read_csv("your_cgm_data.csv")
+data = pl.read_csv("your_cgm_data.csv")
 
 # Fit the model
 result = fit_model(data, N=1024, plot=False)

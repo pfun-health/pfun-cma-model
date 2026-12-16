@@ -5,10 +5,11 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-import pandas as pd
 import pfun_path_helper as pph
 from pfun_common.settings import get_settings
 from pfun_common.utils import setup_logging
+
+from pfun_cma_model.misc.frames import read_csv
 from hashlib import sha256
 
 # Initialize logging based on settings
@@ -219,5 +220,5 @@ class PFunDataPaths:
         """Read sample data from the specified file path."""
         if fpath is None:
             fpath = self.sample_data_fpath
-        df = pd.read_csv(fpath)
+        df = read_csv(fpath)
         return df
